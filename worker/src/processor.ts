@@ -1,6 +1,7 @@
 import { rm } from "node:fs/promises";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { WorkerConfig } from "./config.js";
+import { measureLoudness, computeLevelGainDb } from "./loudness.js";
 import { splitAudioIntoChunks } from "./ffmpeg.js";
 import { startLockHeartbeat } from "./heartbeat.js";
 import { probeAudio } from "./ffprobe.js";
@@ -40,6 +41,7 @@ import {
   transcribeChunk,
 } from "./transcribe.js";
 import { transcribeChunkWithDiarizeFallback } from "./diarize-fallback.js";
+import { repairDegradedRegions } from "./degraded-repair.js";
 import { formatErrorMessage } from "./retry.js";
 
 export class PermanentJobFailure extends Error {
@@ -161,7 +163,25 @@ export async function processJob(
       `[worker] splitting audio into ${config.audioChunkSeconds}s chunks`,
     );
 
+    let gainDb = 0;
+    if (config.autoLevelEnabled) {
+      const loudness = await measureLoudness({
+        ffmpegPath: config.ffmpegPath,
+        inputPath: downloaded.localPath,
+        timeoutMs: config.ffmpegTimeoutSeconds * 1000,
+      });
+      gainDb = computeLevelGainDb(loudness?.integratedLufs ?? null);
+      if (loudness) {
+        console.log(
+          `[worker] level: integrated ${loudness.integratedLufs.toFixed(1)} LUFS; ${gainDb > 0
+            ? `applying +${gainDb.toFixed(1)} dB gain with limiter (-1 dBFS)`
+            : "no adjustment needed"}`,
+        );
+      }
+    }
+
     const chunks = await splitAudioIntoChunks({
+      gainDb,
       ffmpegPath: config.ffmpegPath,
       inputPath: downloaded.localPath,
       outputDir: `${downloaded.jobTmpDir}/chunks`,
@@ -330,6 +350,21 @@ export async function processJob(
         chunkUsedFallback = true;
       }
 
+      let repairedRegions = 0;
+      if (config.degradedRepairEnabled) {
+        const repaired = await repairDegradedRegions({
+          openai, config, chunk, chunkStartSec,
+          segments: transcribed.segments,
+          workDir: `${downloaded.jobTmpDir}/degraded-repair`,
+          assertHealthy: () => heartbeat.assertHealthy(),
+        });
+        transcribed.segments = repaired.segments;
+        repairedRegions = repaired.repairedRegions;
+        if (repairedRegions > 0) {
+          console.log(`[worker] chunk ${chunk.chunkIndex}: repaired ${repairedRegions} degraded region(s) (${repaired.placeholderRegions} to manual placeholder)`);
+        }
+      }
+
       const segments = assignDisplayLabels(transcribed.segments, {
         knownSpeakers,
         apiNewLabelToDisplayLabel,
@@ -356,7 +391,7 @@ export async function processJob(
       await saveSegments(supabase, job.id, job.user_id, segments);
       allSegments.push(...segments);
 
-      if (speakerReferencesEnabled && !chunkUsedFallback && knownSpeakers.length < 4) {
+      if (speakerReferencesEnabled && !chunkUsedFallback && repairedRegions === 0 && knownSpeakers.length < 4) {
         await addSpeakerReferencesFromChunk({
           config,
           chunkPath: chunk.path,
@@ -415,6 +450,14 @@ export async function processJob(
           const segmentsWithMixSuspects =
             relabeled.centers && relabeled.labelsByCluster
               ? relabeled.segments.map((segment) => {
+                  if (segment.needsManualTranscription) {
+                    return {
+                      ...segment,
+                      mixSuspectBoundarySec: null,
+                      mixSuspectSpeakerLabel: null,
+                    };
+                  }
+
                   try {
                     const ownClusterIndex =
                       clusterBySpeakerLabel.get(segment.speakerLabel) ??
@@ -663,7 +706,9 @@ async function addSpeakerReferencesFromChunk(options: {
       return;
     }
 
-    if (knownDisplayLabels.has(candidate.apiLabel)) {
+    // Resuming a saved chunk loses the in-memory repairedRegions flag. Never
+    // promote a recovered unknown speaker into a known-speaker reference.
+    if (candidate.apiLabel === "unknown" || knownDisplayLabels.has(candidate.apiLabel)) {
       continue;
     }
 

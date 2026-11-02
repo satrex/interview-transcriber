@@ -11,49 +11,22 @@ export type AudioChunk = {
   bytes: number;
 };
 
-export async function splitAudioIntoChunks(options: {
+type SplitAudioOptions = {
   ffmpegPath: string;
   inputPath: string;
   outputDir: string;
   jobId: string;
   chunkSeconds: number;
   timeoutMs: number;
-}) {
-  await mkdir(options.outputDir, { recursive: true });
+  gainDb?: number;
+};
 
-  const outputPattern = join(
-    options.outputDir,
-    `${options.jobId}_chunk_%03d.wav`,
-  );
+export async function splitAudioIntoChunks(options: SplitAudioOptions) {
+  await mkdir(options.outputDir, { recursive: true });
 
   await execFileAsync(
     options.ffmpegPath,
-    [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-y",
-      "-i",
-      options.inputPath,
-      "-vn",
-      "-map",
-      "0:a:0",
-      "-ac",
-      "1",
-      "-ar",
-      "16000",
-      "-c:a",
-      "pcm_s16le",
-      "-f",
-      "segment",
-      "-segment_time",
-      String(options.chunkSeconds),
-      "-segment_start_number",
-      "0",
-      "-reset_timestamps",
-      "1",
-      outputPattern,
-    ],
+    buildSplitAudioArgs(options),
     { timeout: options.timeoutMs, killSignal: "SIGKILL" },
   );
 
@@ -96,4 +69,64 @@ function parseChunkFilename(jobId: string, filename: string) {
 
 function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export async function extractAudioRange(options: {
+  ffmpegPath: string;
+  inputPath: string;
+  outputPath: string;
+  chunkIndex: number;
+  startSec: number;
+  endSec: number;
+  timeoutMs: number;
+}): Promise<AudioChunk> {
+  if (options.startSec < 0 || options.endSec <= options.startSec) {
+    throw new Error("Invalid audio extraction range.");
+  }
+  await execFileAsync(options.ffmpegPath, [
+    "-hide_banner", "-loglevel", "error", "-y",
+    "-ss", options.startSec.toFixed(3),
+    "-t", (options.endSec - options.startSec).toFixed(3),
+    "-i", options.inputPath, "-vn", "-map", "0:a:0",
+    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", options.outputPath,
+  ], { timeout: options.timeoutMs, killSignal: "SIGKILL" });
+  return {
+    chunkIndex: options.chunkIndex,
+    path: options.outputPath,
+    bytes: (await stat(options.outputPath)).size,
+  };
+}
+
+export function buildSplitAudioArgs(options: Pick<SplitAudioOptions, "inputPath" | "outputDir" | "jobId" | "chunkSeconds" | "gainDb">): string[] {
+  const outputPattern = join(options.outputDir, `${options.jobId}_chunk_%03d.wav`);
+  return [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      options.inputPath,
+      "-vn",
+      "-map",
+      "0:a:0",
+      // Output -ac runs after filters; downmix first to match the measurement.
+      ...(Number.isFinite(options.gainDb) && options.gainDb! > 0
+        ? ["-af", `aformat=channel_layouts=mono,volume=${options.gainDb}dB,alimiter=limit=0.89:level=0`]
+        : []),
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      "-c:a",
+      "pcm_s16le",
+      "-f",
+      "segment",
+      "-segment_time",
+      String(options.chunkSeconds),
+      "-segment_start_number",
+      "0",
+      "-reset_timestamps",
+      "1",
+      outputPattern,
+    ];
 }

@@ -22,6 +22,7 @@ export type NormalizedSegment = {
   segmentIndex: number;
   mixSuspectBoundarySec?: number | null;
   mixSuspectSpeakerLabel?: string | null;
+  needsManualTranscription?: boolean;
 };
 
 export type TranscribedChunk = {
@@ -110,13 +111,14 @@ export async function transcribeChunk(options: {
 /**
  * Fallback transcription with whisper-1 (verbose_json). Produces no speaker
  * labels — every segment lands on "unknown" and needs manual speaker review.
- * Used only when the diarize model deterministically fails on a sub-chunk.
+ * Also used without a prompt to repair locally degraded output.
  */
 export async function transcribeChunkWithWhisper(options: {
   openai: OpenAI;
   chunk: AudioChunk;
   chunkStartSec: number;
   promptSuffix?: string | null;
+  usePrompt?: boolean;
 }): Promise<TranscribedChunk> {
   const transcription = await createTranscriptionWithRetry({
     openai: options.openai,
@@ -124,6 +126,7 @@ export async function transcribeChunkWithWhisper(options: {
     chunk: options.chunk,
     promptSuffix: options.promptSuffix,
     useDiarization: false,
+    usePrompt: options.usePrompt,
   });
 
   return normalizeTranscriptionResponse(transcription, {
@@ -180,6 +183,40 @@ function normalizeTranscriptionResponse(
   };
 }
 
+export function buildTranscriptionRequest(options: {
+  file: TranscriptionCreateParamsNonStreaming["file"];
+  model: string;
+  promptSuffix?: string | null;
+  knownSpeakers?: Array<{ name: string; dataUrl: string }>;
+  useDiarization: boolean;
+  usePrompt?: boolean;
+}): TranscriptionCreateParamsNonStreaming {
+  const request: TranscriptionCreateParamsNonStreaming = {
+    file: options.file,
+    model: options.model,
+    language: TRANSCRIPTION_LANGUAGE,
+    response_format: options.useDiarization ? "diarized_json" : "verbose_json",
+    temperature: TRANSCRIPTION_TEMPERATURE,
+  };
+
+  if (options.useDiarization) {
+    request.chunking_strategy = "auto";
+  }
+  const promptText = buildTranscriptionPrompt(options.promptSuffix);
+
+  if (!options.useDiarization && options.usePrompt !== false && promptText) {
+    request.prompt = promptText;
+  }
+
+  if (options.knownSpeakers && options.knownSpeakers.length > 0) {
+    request.known_speaker_names = options.knownSpeakers.map((speaker) => speaker.name);
+    request.known_speaker_references = options.knownSpeakers.map(
+      (speaker) => speaker.dataUrl,
+    );
+  }
+  return request;
+}
+
 async function createTranscriptionWithRetry(options: {
   openai: OpenAI;
   model: string;
@@ -187,37 +224,18 @@ async function createTranscriptionWithRetry(options: {
   promptSuffix?: string | null;
   knownSpeakers?: Array<{ name: string; dataUrl: string }>;
   useDiarization: boolean;
+  usePrompt?: boolean;
 }) {
   let attempt = 1;
-  const useDiarization = options.useDiarization;
 
   while (true) {
     const startedAt = Date.now();
 
     try {
-      const request: TranscriptionCreateParamsNonStreaming = {
+      const request = buildTranscriptionRequest({
+        ...options,
         file: createReadStream(options.chunk.path),
-        model: options.model,
-        language: TRANSCRIPTION_LANGUAGE,
-        response_format: useDiarization ? "diarized_json" : "verbose_json",
-        temperature: TRANSCRIPTION_TEMPERATURE,
-      };
-
-      if (useDiarization) {
-        request.chunking_strategy = "auto";
-      }
-      const promptText = buildTranscriptionPrompt(options.promptSuffix);
-
-      if (!useDiarization && promptText) {
-        request.prompt = promptText;
-      }
-
-      if (options.knownSpeakers && options.knownSpeakers.length > 0) {
-        request.known_speaker_names = options.knownSpeakers.map((speaker) => speaker.name);
-        request.known_speaker_references = options.knownSpeakers.map(
-          (speaker) => speaker.dataUrl,
-        );
-      }
+      });
 
       const transcription = (await options.openai.audio.transcriptions.create(
         request,

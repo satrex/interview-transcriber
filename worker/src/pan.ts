@@ -284,6 +284,7 @@ export function relabelSegmentsByPan(options: {
   const clusterInputs = segmentPans
     .filter(
       (item) =>
+        !item.segment.needsManualTranscription &&
         item.weightSec >= MIN_CLUSTER_SEGMENT_SEC &&
         item.pan.energyPerSec >= energyFloor,
     )
@@ -317,6 +318,7 @@ export function relabelSegmentsByPan(options: {
       clusterIndex: nearest,
       confident:
         !filteredOut &&
+        !item.segment.needsManualTranscription &&
         localGap >= Math.max(SILENCE_EPSILON, minAdjacentGap * AMBIGUOUS_MARGIN_RATIO),
     };
   });
@@ -380,6 +382,12 @@ export function relabelSegmentsByPan(options: {
 
   let changedCount = 0;
   const relabeled = points.map((point) => {
+    // Placeholders for un-transcribed audio have no speech to attribute; leave
+    // them "unknown" for manual transcription instead of guessing from pan.
+    if (point.segment.needsManualTranscription) {
+      return point.segment;
+    }
+
     const speakerLabel = labelsByCluster.get(point.clusterIndex) ?? point.segment.speakerLabel;
     if (speakerLabel !== point.segment.speakerLabel) {
       changedCount += 1;

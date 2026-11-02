@@ -22,6 +22,8 @@ export type WorkerConfig = {
   panRelabelEnabled: boolean;
   speakerReferencesEnabled: boolean;
   mixResplitEnabled: boolean;
+  degradedRepairEnabled: boolean;
+  autoLevelEnabled: boolean;
 };
 
 export function loadConfig(): WorkerConfig {
@@ -90,6 +92,16 @@ export function loadConfig(): WorkerConfig {
       process.env.SPEAKER_REFERENCES_ENABLED,
       true,
       "SPEAKER_REFERENCES_ENABLED",
+    ),
+    autoLevelEnabled: parseBoolean(
+      process.env.AUTO_LEVEL_ENABLED,
+      true,
+      "AUTO_LEVEL_ENABLED",
+    ),
+    degradedRepairEnabled: parseBoolean(
+      process.env.DEGRADED_REPAIR_ENABLED,
+      true,
+      "DEGRADED_REPAIR_ENABLED",
     ),
     mixResplitEnabled: parseBoolean(
       process.env.SPEAKER_MIX_RESPLIT_ENABLED,

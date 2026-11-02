@@ -215,3 +215,79 @@ Do not delete `transcription_segments` for a normal retry. If saved segments exi
 delete from transcription_segments
 where job_id = '<job-id>';
 ```
+
+### Degraded repetition repair
+
+`DEGRADED_REPAIR_ENABLED` defaults to `true`. Set it to `false` to skip detection
+and repair entirely. After either normal diarization or the existing 5xx fallback,
+repeat clusters are detected per chunk before display labels are assigned. The
+thresholds are constants in `src/degraded-output.ts`: 4 identical normalized texts
+of at least 4 characters in 10 seconds, excluding common interjections. At least
+12 fragments shorter than 0.3 seconds can extend a repeat region within 10 seconds;
+fragmentation alone cannot trigger repair. Regions merge within 3 seconds, receive
+1.5 seconds of padding, and expand to include whole overlapping segments. Regions
+longer than 90 seconds are logged and skipped.
+Normalized text containing hiragana, katakana, or kanji is excluded from repetition counting to avoid flagging real Japanese greetings.
+Known limitation: hallucinated repetitions that remain in Japanese are not detected by the repetition signal.
+
+Only detected ranges are extracted and transcribed with `whisper-1` **without any
+prompt or term dictionary**. The experiment's prompted requests hallucinated the
+prompt text; the existing 5xx fallback still uses its original prompt, and the same
+risk there remains a separate, unverified issue. Repaired text has speaker
+`unknown`. Browser-compressed uploads are generally mono, so pan relabel cannot
+recover speakers; users must assign those labels. Chunks repaired in this pass
+are not used to collect speaker references. On resume, `unknown` candidates are
+excluded because the in-memory repair count is no longer available. Temporary repair audio is removed even
+on failure. Replacements are sorted and reindexed from zero within the chunk.
+
+Remaining repetition or a content failure (5xx/timeout) creates an existing manual
+transcription placeholder. Other failures propagate. An empty Whisper result
+removes the original degraded segments without a placeholder and logs the range.
+Apply migration `0027_manual_transcription_segments.sql` before deploying Web and
+then worker; a database without 0027 cannot store these placeholders.
+
+Reviewer-only read-only analysis (not run during implementation):
+`cd worker && node --env-file=.env --import tsx scripts/analyze-degraded.ts`.
+It reads all jobs/segments with pagination, detects separately per chunk, reports
+up to 20 longest regions per job plus the specified target ranges, and compares
+threshold variants. Use a stable database snapshot for consistent pagination.
+ASCII-English ratios are review evidence only, never a detection signal.
+
+Implementation choices: the 10-second window includes starts exactly at its end;
+fragmentation proximity is measured between interval edges and extends the original
+repeat region (never another fragmentation region). Overlapping segment expansion
+runs until no boundary crosses an original segment. Thresholds remain as specified;
+the supplied 33-row fixture yields one region at 1444.104–1452.504 seconds.
+
+### Automatic level adjustment
+
+`AUTO_LEVEL_ENABLED` defaults to `true`; set it to `false` to skip measurement
+and adjustment entirely. Before chunking, ebur128 measures the whole source after
+mono downmix. Quiet recordings receive fixed gain targeting -20 LUFS, capped at
++18 dB; gains below 3 dB are skipped. Loud recordings are unchanged and gain is
+never negative. The adjusted filter explicitly downmixes before applying
+`volume=<gain>dB,alimiter=limit=0.89:level=0` (approximately -1 dBFS, auto level off).
+All chunks share the same gain. Silence at or below -70 LUFS, invalid measurements,
+ffmpeg errors and timeouts log a warning and continue without adjustment.
+Measurement uses the existing `FFMPEG_TIMEOUT_SECONDS` timeout.
+
+Transcription and browser playback use the same adjusted chunks. Existing jobs'
+playback volume does not change until reprocessing. Resume recreates chunks using
+the same deterministic measurement; saved transcript segments are still skipped.
+Fallback re-splitting and degraded repair inherit adjusted chunk audio without
+applying gain again. Stereo pan analysis and optional L/R mix re-splitting use the
+original source and are unaffected (`SPEAKER_MIX_RESPLIT_ENABLED=false` by default).
+Project parts are measured independently, so their gains can differ.
+A source that is already clipped can still receive gain if its integrated loudness
+is low; the limiter caps the adjusted signal, but cannot repair source clipping.
+
+Check limiter availability on the VPS before enabling:
+
+```bash
+ffmpeg -h filter=alimiter
+```
+
+Implementation/test choices: mono downmix is explicit in the adjustment filter
+because output `-ac 1` runs after filtering. The integration test uses a sine
+attenuated by 12 dB; attenuation by 30 dB would require more than the allowed
+18 dB gain to reach -20 LUFS. Gain-cap behavior is tested separately.

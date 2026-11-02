@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type OpenAI from "openai";
 import type { WorkerConfig } from "./config.js";
 import { splitAudioIntoChunks, type AudioChunk } from "./ffmpeg.js";
+import { probeAudio } from "./ffprobe.js";
 import { formatErrorMessage } from "./retry.js";
 import type { TranscriptionJob } from "./supabase.js";
 import {
@@ -12,6 +13,9 @@ import {
   type NormalizedSegment,
   type TranscribedChunk,
 } from "./transcribe.js";
+
+/** Speaker label for placeholders; matches the whisper (no-diarization) path. */
+const MANUAL_PLACEHOLDER_LABEL = "unknown";
 
 /**
  * Recovers a chunk that the diarize model deterministically fails on (the
@@ -66,6 +70,7 @@ export async function transcribeChunkWithDiarizeFallback(options: {
       chunk: subChunk,
       chunkStartSec: subChunkStartSec,
       promptSuffix: options.promptSuffix,
+      subchunkSeconds,
     });
 
     for (const segment of transcribed.segments) {
@@ -96,6 +101,7 @@ async function transcribeSubChunk(options: {
   chunk: AudioChunk;
   chunkStartSec: number;
   promptSuffix?: string | null;
+  subchunkSeconds: number;
 }): Promise<TranscribedChunk> {
   try {
     return await transcribeChunk({
@@ -115,11 +121,95 @@ async function transcribeSubChunk(options: {
       `[worker] sub-chunk ${options.chunk.chunkIndex} fell back to whisper-1 (no diarization); speaker labels need manual review. ${formatErrorMessage(error)}`,
     );
 
-    return transcribeChunkWithWhisper({
-      openai: options.openai,
-      chunk: options.chunk,
-      chunkStartSec: options.chunkStartSec,
-      promptSuffix: options.promptSuffix,
-    });
+    try {
+      return await transcribeChunkWithWhisper({
+        openai: options.openai,
+        chunk: options.chunk,
+        chunkStartSec: options.chunkStartSec,
+        promptSuffix: options.promptSuffix,
+      });
+    } catch (whisperError) {
+      if (!isDiarizeContentFailure(whisperError)) {
+        throw whisperError;
+      }
+
+      console.warn(
+        `[worker] sub-chunk ${options.chunk.chunkIndex} failed all transcription fallbacks; saving manual-transcription placeholder for ${options.chunkStartSec}s. ${formatErrorMessage(whisperError)}`,
+      );
+
+      return buildManualPlaceholder(options);
+    }
   }
+}
+
+/**
+ * Represents a sub-chunk that no model could transcribe as a single empty
+ * placeholder segment covering its time range. The user transcribes it by ear
+ * in the web UI. Kept as a real segment (with start/end) so segment playback
+ * can replay exactly that span.
+ */
+async function buildManualPlaceholder(options: {
+  config: WorkerConfig;
+  chunk: AudioChunk;
+  chunkStartSec: number;
+  subchunkSeconds: number;
+}): Promise<TranscribedChunk> {
+  const durationSec = await probeSubChunkDuration(options);
+
+  return {
+    segments: [
+      createManualPlaceholderSegment({
+        chunkIndex: options.chunk.chunkIndex,
+        startSec: options.chunkStartSec,
+        durationSec,
+      }),
+    ],
+    skippedSegmentsCount: 0,
+    sourceSegmentsCount: 0,
+  };
+}
+
+/**
+ * Empty placeholder segment for a span no model could transcribe. Text is empty
+ * and the speaker is "unknown" so downstream skip/punctuation heuristics ignore
+ * it and pan relabel leaves it alone; the user fills it in by ear.
+ */
+export function createManualPlaceholderSegment(options: {
+  chunkIndex: number;
+  startSec: number;
+  durationSec: number;
+}): NormalizedSegment {
+  return {
+    speakerLabel: MANUAL_PLACEHOLDER_LABEL,
+    startSec: options.startSec,
+    endSec: options.startSec + options.durationSec,
+    text: "",
+    chunkIndex: options.chunkIndex,
+    segmentIndex: 0,
+    needsManualTranscription: true,
+  };
+}
+
+async function probeSubChunkDuration(options: {
+  config: WorkerConfig;
+  chunk: AudioChunk;
+  subchunkSeconds: number;
+}): Promise<number> {
+  try {
+    const info = await probeAudio(
+      options.config.ffprobePath,
+      options.chunk.path,
+      options.config.ffmpegTimeoutSeconds * 1000,
+    );
+
+    if (info.durationSec && info.durationSec > 0) {
+      return info.durationSec;
+    }
+  } catch (error) {
+    console.warn(
+      `[worker] failed to probe placeholder sub-chunk duration; using nominal ${options.subchunkSeconds}s. ${formatErrorMessage(error)}`,
+    );
+  }
+
+  return options.subchunkSeconds;
 }

@@ -9,6 +9,7 @@ export type SavedJobSegment = {
   text: string;
   chunkIndex: number;
   segmentIndex: number;
+  needsManualTranscription: boolean;
 };
 
 export async function loadJobSegments(
@@ -20,7 +21,9 @@ export async function loadJobSegments(
     () =>
       supabase
         .from("transcription_segments")
-        .select("speaker_label, start_sec, end_sec, text, chunk_index, segment_index")
+        .select(
+          "speaker_label, start_sec, end_sec, text, chunk_index, segment_index, needs_manual_transcription",
+        )
         .eq("job_id", jobId)
         .order("chunk_index", { ascending: true })
         .order("segment_index", { ascending: true }),
@@ -37,6 +40,7 @@ export async function loadJobSegments(
     text: String(segment.text),
     chunkIndex: Number(segment.chunk_index),
     segmentIndex: Number(segment.segment_index),
+    needsManualTranscription: Boolean(segment.needs_manual_transcription),
   }));
 }
 
@@ -80,6 +84,7 @@ export async function saveSegments(
             segment_index: segment.segmentIndex,
             mix_suspect_boundary_sec: segment.mixSuspectBoundarySec ?? null,
             mix_suspect_speaker_label: segment.mixSuspectSpeakerLabel ?? null,
+            needs_manual_transcription: segment.needsManualTranscription ?? false,
           })),
           {
             onConflict: "job_id,chunk_index,segment_index",
