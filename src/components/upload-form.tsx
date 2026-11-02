@@ -11,6 +11,7 @@ import {
   createProjectAction,
 } from "@/app/actions";
 import { createBrowserSupabaseClient } from "@/lib/supabase/browser";
+import { parseAudioChannels } from "@/lib/audio-channels";
 import {
   AUDIO_BUCKET,
   buildUserProjectSourceStoragePath,
@@ -191,7 +192,7 @@ export function UploadForm() {
           className="block w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 file:mr-4 file:rounded-md file:border-0 file:bg-zinc-900 file:px-4 file:py-2 file:text-sm file:font-medium file:text-white disabled:cursor-not-allowed disabled:bg-zinc-100"
         />
         <p className="text-sm text-zinc-500">
-          mp3, m4a, wav / 最大 1GB。アップロード前に m4a、mono、16kHz、32kbps へ変換します。
+          mp3, m4a, wav / 最大 1GB。アップロード前に m4a、16kHz へ変換します。ステレオ音源は48kbpsで左右を保持し、それ以外はモノラル32kbpsに変換します。
         </p>
       </div>
 
@@ -320,7 +321,6 @@ async function transcodeAudio(file: File, onProgress: (progress: number) => void
   const [{ FFmpeg }, { fetchFile }] = await Promise.all([import("@ffmpeg/ffmpeg"), import("@ffmpeg/util")]);
   const ffmpeg = new FFmpeg();
   const inputName = `input.${getFileExtension(file.name) || "audio"}`;
-  const outputName = `${stripExtension(file.name) || "audio"}-16khz-32kbps.m4a`;
 
   ffmpeg.on("progress", ({ progress }) => {
     onProgress(Math.max(0, Math.min(progress, 1)));
@@ -329,16 +329,29 @@ async function transcodeAudio(file: File, onProgress: (progress: number) => void
   await ffmpeg.load({ coreURL: "/ffmpeg/ffmpeg-core.js", wasmURL: "/ffmpeg/ffmpeg-core.wasm" });
   await ffmpeg.writeFile(inputName, await fetchFile(file));
 
+  const probeLog: string[] = [];
+  const collectLog = ({ message }: { message: string }) => { probeLog.push(message); };
+  ffmpeg.on("log", collectLog);
+  try {
+    // Input-only inspection exits nonzero because no output was requested.
+    await ffmpeg.exec(["-i", inputName]);
+  } finally {
+    ffmpeg.off("log", collectLog);
+  }
+  const stereo = parseAudioChannels(probeLog.join("\n")) === 2;
+  const suffix = stereo ? "-16khz-48kbps-stereo.m4a" : "-16khz-32kbps.m4a";
+  const outputName = `${stripExtension(file.name) || "audio"}${suffix}`;
+
   const exitCode = await ffmpeg.exec([
     "-i",
     inputName,
     "-vn",
     "-ac",
-    "1",
+    stereo ? "2" : "1",
     "-ar",
     "16000",
     "-b:a",
-    "32k",
+    stereo ? "48k" : "32k",
     "-c:a",
     "aac",
     "-profile:a",

@@ -26,6 +26,7 @@ import {
   buildTranscriptMarkdown,
   buildTranscriptText,
   formatTimestamp,
+  getEffectiveSegmentText,
   type SegmentEdit,
   type SegmentEditMap,
   type SpeakerNameMap,
@@ -1422,6 +1423,11 @@ const SegmentEditForm = memo(function SegmentEditForm({
               [{formatTimestamp(segment.startSec)} - {formatTimestamp(segment.endSec)}]
             </span>
             <span className="font-semibold text-zinc-950">{speakerName}</span>
+            {segment.needsManualTranscription ? (
+              <span className="rounded-md bg-amber-100 px-2 py-1 text-xs font-medium text-amber-900">
+                要手起こし
+              </span>
+            ) : null}
             {hasSavedEdit ? (
               <span className="rounded-md bg-sky-100 px-2 py-1 text-xs font-medium text-sky-800">
                 編集済み
@@ -1782,7 +1788,7 @@ function buildEffectiveSegments(
       {
         ...segment,
         speakerLabel: edit?.speakerOverride ?? segment.speakerLabel,
-        text: edit?.editedText ?? segment.text,
+        text: getEffectiveSegmentText(segment, edit),
       },
     ];
   });

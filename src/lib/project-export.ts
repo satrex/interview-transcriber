@@ -3,6 +3,7 @@ import "server-only";
 import {
   buildTranscriptBlocks,
   buildTranscriptMarkdown,
+  getEffectiveSegmentText,
   type SpeakerNameMap,
   type TranscriptSegment,
 } from "@/lib/transcript";
@@ -252,12 +253,16 @@ async function loadEffectiveSegments({
         return null;
       }
 
-      return {
+      const offsetSegment: TranscriptSegment = {
         ...segment,
         endSec: segment.endSec + partStartSec,
         speakerLabel: edit?.speakerOverride || segment.speakerLabel,
         startSec: segment.startSec + partStartSec,
-        text: edit?.editedText || segment.text,
+      };
+
+      return {
+        ...offsetSegment,
+        text: getEffectiveSegmentText(offsetSegment, edit),
       };
     })
     .filter((segment): segment is TranscriptSegment => segment !== null),

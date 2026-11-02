@@ -18,6 +18,7 @@ type SegmentRow = {
   id: unknown;
   mix_suspect_boundary_sec?: unknown;
   mix_suspect_speaker_label?: unknown;
+  needs_manual_transcription?: unknown;
   segment_index: unknown;
   speaker_label: unknown;
   start_sec: unknown;
@@ -46,7 +47,7 @@ export async function fetchAllSegments(
     const { data, error } = await supabase
       .from("transcription_segments")
       .select(
-        "id, speaker_label, start_sec, end_sec, text, chunk_index, segment_index, mix_suspect_boundary_sec, mix_suspect_speaker_label",
+        "id, speaker_label, start_sec, end_sec, text, chunk_index, segment_index, mix_suspect_boundary_sec, mix_suspect_speaker_label, needs_manual_transcription",
       )
       .eq("job_id", jobId)
       .order("start_sec", { ascending: true })
@@ -81,6 +82,7 @@ export async function fetchAllSegments(
       segment.mix_suspect_speaker_label === undefined
         ? null
         : String(segment.mix_suspect_speaker_label),
+    needsManualTranscription: Boolean(segment.needs_manual_transcription),
     segmentIndex: Number(segment.segment_index),
     speakerLabel: String(segment.speaker_label),
     startSec: Number(segment.start_sec),

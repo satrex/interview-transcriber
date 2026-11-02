@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { ManualTranscriptionPanel } from "@/components/manual-transcription-panel";
 import {
   SpeakerAnalysisPanel,
   type SpeakerAnalysisPanelProps,
@@ -126,6 +127,17 @@ export function InterviewEditor({
         speakerReturnSegmentId={speakerReturnSegmentId}
         speakerNames={speakerNames}
         speakers={speakers}
+      />
+
+      <ManualTranscriptionPanel
+        audioChunkDurationSec={audioChunkDurationSec}
+        audioLoadError={audioLoadError}
+        audioUrl={audioUrl}
+        jobId={jobId}
+        segmentEdits={segmentEdits}
+        segments={segments}
+        speakerNames={speakerNames}
+        speakerOptions={speakers.map((speaker) => speaker.speakerLabel)}
       />
 
       <TranscriptMarkdown

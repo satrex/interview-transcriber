@@ -9,6 +9,7 @@ export type TranscriptSegment = {
   chunkIndex: number;
   mixSuspectBoundarySec?: number | null;
   mixSuspectSpeakerLabel?: string | null;
+  needsManualTranscription?: boolean;
   segmentIndex?: number;
 };
 
@@ -142,6 +143,25 @@ export function buildTranscriptText(
       ].join("\n\n");
     })
     .join("\n\n");
+}
+
+/**
+ * Text to render/export for a segment: the manual edit if present, otherwise the
+ * machine transcript. When a segment the worker could not transcribe still has
+ * no text, returns a visible marker so previews and exports flag the gap instead
+ * of emitting an empty speaker line.
+ */
+export function getEffectiveSegmentText(
+  segment: TranscriptSegment,
+  edit: SegmentEdit | undefined,
+) {
+  const text = edit?.editedText ?? segment.text;
+
+  if (!text.trim() && segment.needsManualTranscription) {
+    return `【要手起こし ${formatTimestamp(segment.startSec)}-${formatTimestamp(segment.endSec)}】`;
+  }
+
+  return text;
 }
 
 export function formatTimestamp(totalSeconds: number) {
