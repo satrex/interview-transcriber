@@ -129,6 +129,63 @@ export function TranscriptMarkdown({
     error: string | null;
     segmentId: string;
   } | null>(null);
+  const [previewSpeakerMenuId, setPreviewSpeakerMenuId] = useState<string | null>(null);
+  const previewSpeakerMenuRef = useRef<HTMLSpanElement | null>(null);
+  const previewSpeakerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previewSpeakerPendingRef = useRef(new Set<string>());
+  const [previewSpeakerPendingIds, setPreviewSpeakerPendingIds] = useState<Record<string, boolean>>({});
+  const [speakerToast, setSpeakerToast] = useState<{
+    segmentId: string;
+    previousSpeakerLabel: string;
+    error: string | null;
+  } | null>(null);
+  const speakerToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (speakerToastTimeoutRef.current) clearTimeout(speakerToastTimeoutRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!previewSpeakerMenuId) return;
+    const menu = previewSpeakerMenuRef.current;
+    const button = previewSpeakerButtonRef.current;
+    if (!menu || !button) return;
+
+    // Inline segments can wrap across lines; anchor to the actual button rect.
+    function positionMenu() {
+      if (!menu || !button) return;
+      const anchor = button.getBoundingClientRect();
+      menu.style.maxHeight = `${Math.max(0, window.innerHeight - 16)}px`;
+      const rect = menu.getBoundingClientRect();
+      menu.style.left = `${Math.max(8, Math.min(anchor.right - rect.width, window.innerWidth - rect.width - 8))}px`;
+      menu.style.top = `${Math.max(8, Math.min(anchor.bottom + 4, window.innerHeight - rect.height - 8))}px`;
+    }
+    positionMenu();
+    menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    function closeOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !menu?.contains(event.target) && !button?.contains(event.target)) {
+        setPreviewSpeakerMenuId(null);
+      }
+    }
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPreviewSpeakerMenuId(null);
+        button?.focus();
+      }
+    }
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    window.addEventListener("resize", positionMenu);
+    window.addEventListener("scroll", positionMenu, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+      window.removeEventListener("resize", positionMenu);
+      window.removeEventListener("scroll", positionMenu, true);
+    };
+  }, [previewSpeakerMenuId]);
+
   const [isPunctuating, setIsPunctuating] = useState(false);
   const [punctuationProgress, setPunctuationProgress] = useState<{
     completed: number;
@@ -159,6 +216,7 @@ export function TranscriptMarkdown({
     if (orderToastTimeoutRef.current) clearTimeout(orderToastTimeoutRef.current);
     setOrderToast({ error, undo, message });
     setSkipToast(null);
+    setSpeakerToast(null);
     orderToastTimeoutRef.current = setTimeout(() => setOrderToast(null), 5000);
   }
 
@@ -212,6 +270,7 @@ export function TranscriptMarkdown({
       event.preventDefault();
       return;
     }
+    setPreviewSpeakerMenuId(null);
     clearOrderDrag();
     orderDragRef.current = source;
     source.dataset.orderDragging = "true";
@@ -480,6 +539,7 @@ export function TranscriptMarkdown({
     }
 
     setOrderToast(null);
+    setSpeakerToast(null);
     setSkipToast({ error, segmentId });
     skipToastTimeoutRef.current = setTimeout(() => {
       setSkipToast(null);
@@ -603,6 +663,62 @@ export function TranscriptMarkdown({
       );
     } finally {
       setIsPunctuating(false);
+    }
+  }
+
+  function showSpeakerToast(segmentId: string, previousSpeakerLabel: string, error: string | null = null) {
+    if (speakerToastTimeoutRef.current) clearTimeout(speakerToastTimeoutRef.current);
+    setSkipToast(null);
+    setOrderToast(null);
+    setSpeakerToast({ segmentId, previousSpeakerLabel, error });
+    speakerToastTimeoutRef.current = setTimeout(() => setSpeakerToast(null), 5000);
+  }
+
+  async function savePreviewSpeaker(segmentId: string, speakerLabel: string, isUndo = false) {
+    setPreviewSpeakerMenuId(null);
+    const segment = segments.find((item) => item.id === segmentId);
+    if (!segment || previewSpeakerPendingRef.current.has(segmentId)) return;
+    const previousOverride = effectiveSegmentEditMap[segmentId]?.speakerOverride ?? null;
+    const previousSpeakerLabel = previousOverride ?? segment.speakerLabel;
+    if (speakerLabel === previousSpeakerLabel) return;
+    previewSpeakerPendingRef.current.add(segmentId);
+    setPreviewSpeakerPendingIds((current) => ({ ...current, [segmentId]: true }));
+    if (isUndo) setSpeakerToast(null);
+    const updateSpeaker = (speakerOverride: string | null) => {
+      updateLocalSegmentEdit(segmentId, (current) => ({
+        editedText: current?.editedText ?? null,
+        isSkipped: current?.isSkipped ?? false,
+        speakerOverride,
+      }));
+    };
+    updateSpeaker(speakerLabel === segment.speakerLabel ? null : speakerLabel);
+    try {
+      const formData = new FormData();
+      formData.set("jobId", jobId);
+      formData.set("segmentId", segmentId);
+      formData.set("speakerLabel", speakerLabel);
+      const result = await saveSegmentSpeaker(formData);
+      if (!result.success || result.savedSpeakerOverride === undefined) {
+        throw new Error(result.error || "話者の保存に失敗しました。");
+      }
+      updateSpeaker(result.savedSpeakerOverride);
+      const committed = committedSegmentEditMapRef.current[segmentId];
+      commitLocalSegmentEdit(segmentId, {
+        editedText: committed?.editedText ?? null,
+        isSkipped: committed?.isSkipped ?? false,
+        speakerOverride: result.savedSpeakerOverride,
+      });
+      if (!isUndo) showSpeakerToast(segmentId, previousSpeakerLabel);
+    } catch (error) {
+      updateSpeaker(previousOverride);
+      showSpeakerToast(segmentId, previousSpeakerLabel, error instanceof Error ? error.message : "話者の保存に失敗しました。");
+    } finally {
+      previewSpeakerPendingRef.current.delete(segmentId);
+      setPreviewSpeakerPendingIds((current) => {
+        const next = { ...current };
+        delete next[segmentId];
+        return next;
+      });
     }
   }
 
@@ -959,6 +1075,54 @@ export function TranscriptMarkdown({
                       </button>
                     ) : null}
                     <button
+                      ref={previewSpeakerMenuId === segment.id ? previewSpeakerButtonRef : undefined}
+                      type="button"
+                      aria-label="このセグメントの話者を変更"
+                      aria-haspopup="menu"
+                      aria-expanded={previewSpeakerMenuId === segment.id}
+                      disabled={Boolean(previewSpeakerPendingIds[segment.id])}
+                      draggable
+                      onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setPreviewSpeakerMenuId((current) => current === segment.id ? null : segment.id);
+                      }}
+                      className={`absolute right-6 top-0 z-10 inline-flex h-5 items-center whitespace-nowrap justify-center rounded-full border border-zinc-200 bg-white/95 px-2 text-xs font-semibold leading-none text-zinc-500 shadow-sm transition hover:text-zinc-900 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-amber-300 disabled:cursor-not-allowed disabled:text-zinc-300 group-hover/preview-segment:opacity-100 group-focus-within/preview-segment:opacity-100 ${previewSpeakerMenuId === segment.id ? "opacity-100" : "opacity-0"}`}
+                    >
+                      話者
+                    </button>
+                    {previewSpeakerMenuId === segment.id ? (
+                      <span
+                        ref={previewSpeakerMenuRef}
+                        role="menu"
+                        aria-label="話者を選択"
+                        draggable
+                        onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
+                        onClick={(event) => { event.preventDefault(); event.stopPropagation(); }}
+                        className="fixed z-50 block w-56 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-sm leading-6 shadow-lg"
+                      >
+                        {speakerLabels.map((label) => (
+                          <button
+                            key={label}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={label === segment.speakerLabel}
+                            disabled={label === segment.speakerLabel}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              void savePreviewSpeaker(segment.id, label);
+                            }}
+                            className="block w-full rounded-sm px-2 py-1 text-left break-words hover:bg-amber-50 focus:bg-amber-50 focus:outline-none focus:ring-2 focus:ring-amber-300 disabled:text-zinc-400"
+                          >
+                            {label === segment.speakerLabel ? "✓ " : ""}
+                            {speakerNames[label] ? `${speakerNames[label]} (${label})` : label}
+                          </button>
+                        ))}
+                      </span>
+                    ) : null}
+                    <button
                       type="button"
                       aria-label="このセグメントをスキップ"
                       title="このセグメントをスキップ"
@@ -994,6 +1158,17 @@ export function TranscriptMarkdown({
           </div>
         ))}
       </div>
+
+      {speakerToast ? (
+        <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg">
+          <span>{speakerToast.error || "話者を変更しました"}</span>
+          {!speakerToast.error ? (
+            <button type="button" disabled={Boolean(previewSpeakerPendingIds[speakerToast.segmentId])} className="shrink-0 underline disabled:opacity-50" onClick={() => void savePreviewSpeaker(speakerToast.segmentId, speakerToast.previousSpeakerLabel, true)}>
+              元に戻す
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {orderToast ? (
         <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg">
@@ -1145,6 +1320,7 @@ const SegmentEditForm = memo(function SegmentEditForm({
   const [textValue, setTextValue] = useState(effectiveText);
   const [speakerValue, setSpeakerValue] = useState(effectiveSpeakerLabel);
   const [skippedValue, setSkippedValue] = useState(isSkipped);
+  const [previousSpeakerOverride, setPreviousSpeakerOverride] = useState(speakerOverride);
   const [previousIsSkipped, setPreviousIsSkipped] = useState(isSkipped);
   const speakerName = speakerNames[speakerValue] || speakerValue;
   const hasSavedEdit = savedEditedText !== null || savedSpeakerOverride !== null;
@@ -1175,6 +1351,19 @@ const SegmentEditForm = memo(function SegmentEditForm({
   if (previousIsSkipped !== isSkipped) {
     setPreviousIsSkipped(isSkipped);
     setSkippedValue(isSkipped);
+  }
+
+  // A form's optimistic edit must not replace its committed rollback baseline.
+  // Effects also keep ref writes out of render while following preview changes.
+  useEffect(() => {
+    if (!speakerPending) committedSpeakerLabelRef.current = effectiveSpeakerLabel;
+  }, [effectiveSpeakerLabel, speakerPending]);
+
+  // Follow preview changes without remounting: the textarea may contain a draft.
+  if (previousSpeakerOverride !== speakerOverride) {
+    setPreviousSpeakerOverride(speakerOverride);
+    setSpeakerValue(effectiveSpeakerLabel);
+    if (!speakerPending) setSavedSpeakerOverride(speakerOverride);
   }
 
   function updateTextValue(nextText: string) {
