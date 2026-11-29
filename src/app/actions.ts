@@ -1866,3 +1866,41 @@ async function deleteStorageObjects(options: {
 
   return null;
 }
+
+export async function saveSegmentOrder(input: {
+  jobId: string;
+  updates: Array<{ segmentId: string; sortKey: number | null }>;
+}): Promise<{ error: string | null; success: boolean }> {
+  if (!input || typeof input.jobId !== "string" || !input.jobId.trim() ||
+      !Array.isArray(input.updates) || input.updates.length < 1 || input.updates.length > 200 ||
+      input.updates.some((update) => !update || typeof update.segmentId !== "string" || !update.segmentId.trim() ||
+        (update.sortKey !== null && (typeof update.sortKey !== "number" || !Number.isFinite(update.sortKey)))) ||
+      new Set(input.updates.map((update) => update.segmentId)).size !== input.updates.length) {
+    return { error: "並び順の更新内容が不正です（1〜200件、重複なし、有限のキーが必要です）。", success: false };
+  }
+  try {
+    const supabase = await createServerSupabaseClient();
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError || !user) return { error: "ログインが必要です。", success: false };
+    for (let offset = 0; offset < input.updates.length; offset += 100) {
+      const ids = input.updates.slice(offset, offset + 100).map((update) => update.segmentId);
+      const { data, error } = await supabase.from("transcription_segments")
+        .select("id").eq("job_id", input.jobId).in("id", ids);
+      if (error || !data || data.length !== ids.length) {
+        return { error: "指定したジョブのsegmentが見つかりません。", success: false };
+      }
+    }
+    const { error } = await supabase.from("transcription_segment_edits").upsert(
+      input.updates.map((update) => ({ segment_id: update.segmentId, job_id: input.jobId, user_id: user.id, sort_key: update.sortKey })),
+      { onConflict: "segment_id" },
+    );
+    if (error) {
+      return { error: error.message.includes("sort_key") && (error.code === "PGRST204" || error.code === "42703" || error.message.includes("does not exist"))
+        ? "マイグレーション 0028 が未適用です。"
+        : `並び順の保存に失敗しました: ${error.message}`, success: false };
+    }
+    return { error: null, success: true };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "並び順の保存に失敗しました。", success: false };
+  }
+}

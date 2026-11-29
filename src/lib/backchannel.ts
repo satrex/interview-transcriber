@@ -58,7 +58,7 @@ export function classifyBackchannels(
       continue;
     }
 
-    if (edit?.speakerOverride) {
+    if (edit?.speakerOverride || edit?.sortKey != null) {
       continue;
     }
 

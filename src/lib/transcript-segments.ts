@@ -26,6 +26,7 @@ type SegmentRow = {
 };
 
 type SegmentEditRow = {
+  sort_key?: unknown;
   edited_speaker_label?: unknown;
   edited_text: unknown;
   is_skipped: unknown;
@@ -101,6 +102,7 @@ export async function fetchAllSegmentEdits(
   const pageSize = normalizePageSize(options.pageSize);
   const rows = await fetchSegmentEditRows({
     includeSpeakerOverride: true,
+    includeSortKey: true,
     jobId,
     pageSize,
     supabase,
@@ -110,20 +112,23 @@ export async function fetchAllSegmentEdits(
 }
 
 async function fetchSegmentEditRows({
+  includeSortKey,
   includeSpeakerOverride,
   jobId,
   pageSize,
   supabase,
 }: {
+  includeSortKey: boolean;
   includeSpeakerOverride: boolean;
   jobId: string;
   pageSize: number;
   supabase: ServerSupabaseClient;
 }) {
   const rows: SegmentEditRow[] = [];
-  const selectColumns = includeSpeakerOverride
-    ? "segment_id, edited_text, edited_speaker_label, is_skipped"
-    : "segment_id, edited_text, is_skipped";
+  const selectColumns = ["segment_id", "edited_text", "is_skipped",
+    ...(includeSpeakerOverride ? ["edited_speaker_label"] : []),
+    ...(includeSortKey ? ["sort_key"] : []),
+  ].join(", ");
 
   for (let offset = 0; ; offset += pageSize) {
     const { data, error } = await supabase
@@ -136,10 +141,16 @@ async function fetchSegmentEditRows({
     if (isMissingEditedSpeakerLabelColumn(error) && includeSpeakerOverride) {
       return fetchSegmentEditRows({
         includeSpeakerOverride: false,
+        includeSortKey,
         jobId,
         pageSize,
         supabase,
       });
+    }
+
+    if (includeSortKey && error?.message.includes("sort_key") &&
+        (error.message.includes("does not exist") || error.code === "PGRST204")) {
+      return fetchSegmentEditRows({ includeSortKey: false, includeSpeakerOverride, jobId, pageSize, supabase });
     }
 
     if (error) {
@@ -162,6 +173,7 @@ function buildSegmentEditMap(rows: SegmentEditRow[]) {
 
   for (const row of rows) {
     segmentEdits[String(row.segment_id)] = {
+      sortKey: typeof row.sort_key === "number" && Number.isFinite(row.sort_key) ? row.sort_key : null,
       editedText:
         typeof row.edited_text === "string" && row.edited_text.trim()
           ? row.edited_text

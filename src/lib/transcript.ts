@@ -16,6 +16,7 @@ export type TranscriptSegment = {
 export type SpeakerNameMap = Record<string, string>;
 
 export type SegmentEdit = {
+  sortKey: number | null;
   editedText: string | null;
   speakerOverride: string | null;
   isSkipped: boolean;

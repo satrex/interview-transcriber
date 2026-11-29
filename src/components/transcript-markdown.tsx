@@ -3,6 +3,7 @@
 import {
   type CSSProperties,
   type FormEvent,
+  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   memo,
@@ -15,6 +16,7 @@ import {
 import {
   punctuateProjectSegments,
   saveSegmentEdit,
+  saveSegmentOrder,
   saveSegmentSpeaker,
   saveSegmentSkip,
   type SegmentEditActionState,
@@ -37,6 +39,11 @@ import {
   type BackchannelMode,
 } from "@/lib/backchannel";
 import { useSegmentAudioPlayback } from "./use-segment-audio-playback";
+
+import { computeSegmentMove, orderSegmentsForDisplay } from "@/lib/segment-order";
+
+type ContentEdit = Omit<SegmentEdit, "sortKey">;
+type OrderUpdate = { segmentId: string; sortKey: number | null };
 
 export type TranscriptMarkdownProps = {
   activeReturnHighlightSegmentId?: string | null;
@@ -134,6 +141,115 @@ export function TranscriptMarkdown({
   const [segmentFormRevisions, setSegmentFormRevisions] = useState<
     Record<string, number>
   >({});
+
+  const displaySegments = useMemo(() => orderSegmentsForDisplay(segments, effectiveSegmentEditMap), [segments, effectiveSegmentEditMap]);
+
+  const orderPendingRef = useRef(false);
+  const [orderPending, setOrderPending] = useState(false);
+  const [orderToast, setOrderToast] = useState<{ error: string | null; undo: OrderUpdate[]; message: string } | null>(null);
+  const orderToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const orderDragRef = useRef<HTMLElement | null>(null);
+  const orderMarkerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => () => {
+    if (orderToastTimeoutRef.current) clearTimeout(orderToastTimeoutRef.current);
+  }, []);
+
+  function showOrderToast(error: string | null, undo: OrderUpdate[] = [], message = "セグメントを移動しました") {
+    if (orderToastTimeoutRef.current) clearTimeout(orderToastTimeoutRef.current);
+    setOrderToast({ error, undo, message });
+    setSkipToast(null);
+    orderToastTimeoutRef.current = setTimeout(() => setOrderToast(null), 5000);
+  }
+
+  async function persistSegmentOrder(updates: OrderUpdate[], isUndo = false) {
+    if (orderPendingRef.current || updates.length === 0) return;
+    // Do not split an oversized rebalance into writes that could partially succeed.
+    if (updates.length > 200) {
+      showOrderToast("並び替えに200件を超える更新が必要です。別の位置へ移動してください。");
+      return;
+    }
+    const previous = updates.map(({ segmentId }) => ({ segmentId, sortKey: effectiveSegmentEditMap[segmentId]?.sortKey ?? null }));
+    orderPendingRef.current = true;
+    setOrderPending(true);
+    setOrderToast(null);
+    setEffectiveSegmentEditMap((current) => applySegmentOrder(current, updates));
+    try {
+      const result = await saveSegmentOrder({ jobId, updates });
+      if (!result.success) throw new Error(result.error || "並び順の保存に失敗しました。");
+      committedSegmentEditMapRef.current = applySegmentOrder(committedSegmentEditMapRef.current, updates);
+      if (!isUndo) showOrderToast(null, previous, updates.length === 1 && updates[0].sortKey === null ? "時系列の位置に戻しました" : "セグメントを移動しました");
+    } catch (error) {
+      // Only roll back order: text/skip/speaker saves may have finished while awaiting the request.
+      setEffectiveSegmentEditMap((current) => applySegmentOrder(current, previous));
+      showOrderToast(error instanceof Error ? error.message : "並び順の保存に失敗しました。");
+    } finally {
+      orderPendingRef.current = false;
+      setOrderPending(false);
+    }
+  }
+
+  const persistSegmentOrderRef = useRef(persistSegmentOrder);
+  useEffect(() => { persistSegmentOrderRef.current = persistSegmentOrder; });
+  const resetSegmentOrder = useCallback((segmentId: string) => {
+    void persistSegmentOrderRef.current([{ segmentId, sortKey: null }]);
+  }, []);
+
+  function clearOrderMarker() {
+    if (orderMarkerRef.current) delete orderMarkerRef.current.dataset.orderPlacement;
+    orderMarkerRef.current = null;
+  }
+
+  function clearOrderDrag() {
+    clearOrderMarker();
+    if (orderDragRef.current) delete orderDragRef.current.dataset.orderDragging;
+    orderDragRef.current = null;
+  }
+
+  function handleOrderDragStart(event: ReactDragEvent<HTMLDivElement>) {
+    const source = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-order-segment]") : null;
+    if (orderPendingRef.current || !source) {
+      event.preventDefault();
+      return;
+    }
+    clearOrderDrag();
+    orderDragRef.current = source;
+    source.dataset.orderDragging = "true";
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", source.dataset.orderSegment!);
+  }
+
+  function getOrderDropTarget(event: ReactDragEvent<HTMLDivElement>) {
+    const target = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-order-segment], [data-order-before]") : null;
+    if (!target || !event.currentTarget.contains(target)) return null;
+    return { element: target, segmentId: target.dataset.orderBefore ?? target.dataset.orderSegment!,
+      placement: target.dataset.orderBefore ? "before" as const : getInlineDropPlacement(target, event.clientX, event.clientY) };
+  }
+
+  function handleOrderDragOver(event: ReactDragEvent<HTMLDivElement>) {
+    if (orderPendingRef.current || !orderDragRef.current) return;
+    const target = getOrderDropTarget(event);
+    clearOrderMarker();
+    if (!target) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    target.element.dataset.orderPlacement = target.placement;
+    orderMarkerRef.current = target.element;
+  }
+
+  function handleOrderDrop(event: ReactDragEvent<HTMLDivElement>) {
+    const movedSegmentId = orderDragRef.current?.dataset.orderSegment;
+    const target = getOrderDropTarget(event);
+    clearOrderDrag();
+    if (orderPendingRef.current || !movedSegmentId || !target) return;
+    event.preventDefault();
+    try {
+      const updates = computeSegmentMove({ segments: displaySegments, segmentEdits: effectiveSegmentEditMap, movedSegmentId, targetSegmentId: target.segmentId, placement: target.placement });
+      void persistSegmentOrder(updates);
+    } catch (error) {
+      showOrderToast(error instanceof Error ? error.message : "並び順を計算できませんでした。");
+    }
+  }
 
   const effectiveSegments = useMemo(
     () => buildEffectiveSegments(segments, effectiveSegmentEditMap),
@@ -309,21 +425,21 @@ export function TranscriptMarkdown({
   const updateLocalSegmentEdit = useCallback(
     (
       segmentId: string,
-      updater: (current: SegmentEdit | undefined) => SegmentEdit,
+      updater: (current: SegmentEdit | undefined) => ContentEdit,
     ) => {
       setEffectiveSegmentEditMap((current) => ({
         ...current,
-        [segmentId]: updater(current[segmentId]),
+        [segmentId]: { ...updater(current[segmentId]), sortKey: current[segmentId]?.sortKey ?? null },
       }));
     },
     [],
   );
 
   const commitLocalSegmentEdit = useCallback(
-    (segmentId: string, edit: SegmentEdit) => {
+    (segmentId: string, edit: ContentEdit) => {
       committedSegmentEditMapRef.current = {
         ...committedSegmentEditMapRef.current,
-        [segmentId]: edit,
+        [segmentId]: { ...edit, sortKey: committedSegmentEditMapRef.current[segmentId]?.sortKey ?? null },
       };
     },
     [],
@@ -363,6 +479,7 @@ export function TranscriptMarkdown({
       clearTimeout(skipToastTimeoutRef.current);
     }
 
+    setOrderToast(null);
     setSkipToast({ error, segmentId });
     skipToastTimeoutRef.current = setTimeout(() => {
       setSkipToast(null);
@@ -446,6 +563,7 @@ export function TranscriptMarkdown({
               next[segmentId] = {
                 editedText,
                 isSkipped: currentEdit?.isSkipped || false,
+                sortKey: currentEdit?.sortKey ?? null,
                 speakerOverride: currentEdit?.speakerOverride || null,
               };
             }
@@ -758,12 +876,20 @@ export function TranscriptMarkdown({
       <div
         className="mt-6 min-h-64 rounded-md border border-zinc-200 bg-white p-4 text-sm leading-7 text-zinc-900"
         aria-label="Markdown preview"
+        onDragStart={handleOrderDragStart}
+        onDragOver={handleOrderDragOver}
+        onDrop={handleOrderDrop}
+        onDragEnd={clearOrderDrag}
+        onDragLeave={(event) => {
+          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) clearOrderMarker();
+        }}
       >
         {previewBlocks.map((block) => (
-          <div key={`${block.speakerLabel}-${block.startSec}`} className="mb-4">
+          <div key={block.segments[0].id} className="mb-4">
             <p className="mt-2 text-sm leading-8 text-zinc-700">
               <button
                 type="button"
+                data-order-before={block.segments[0].id}
                 onClick={() => {
                   const firstSegmentId = block.segments[0]?.id;
 
@@ -787,6 +913,9 @@ export function TranscriptMarkdown({
                   <span
                     key={segment.id}
                     id={getSegmentPreviewDomId(segment.id)}
+                    draggable
+                    data-order-segment={segment.id}
+                    data-order-moved={effectiveSegmentEditMap[segment.id]?.sortKey != null ? "true" : undefined}
                     className={`group/preview-segment relative inline scroll-mt-6 rounded-sm transition ${
                       activeReturnHighlightSegmentId === segment.id ||
                       highlightedPreviewSegmentId === segment.id
@@ -797,6 +926,7 @@ export function TranscriptMarkdown({
                     {splitPreviewSentences(segment.text).map((sentence, idx) => (
                       <a
                         key={`${segment.id}-${idx}`}
+                        draggable={false}
                         href={`#${getSegmentEditDomId(segment.id)}`}
                         onClick={(event) => {
                           event.preventDefault();
@@ -865,6 +995,13 @@ export function TranscriptMarkdown({
         ))}
       </div>
 
+      {orderToast ? (
+        <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg">
+          <span>{orderToast.error || orderToast.message}</span>
+          {!orderToast.error && orderToast.undo.length > 0 ? <button type="button" disabled={orderPending} className="shrink-0 underline disabled:opacity-50" onClick={() => void persistSegmentOrder(orderToast.undo, true)}>元に戻す</button> : null}
+        </div>
+      ) : null}
+
       {skipToast ? (
         <div
           className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md border border-zinc-200 bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg"
@@ -902,7 +1039,7 @@ export function TranscriptMarkdown({
       ) : null}
 
       <div className="mt-8 space-y-3">
-        {segments.map((segment) => (
+        {displaySegments.map((segment) => (
           <SegmentEditForm
             key={`${segment.id}-${segmentFormRevisions[segment.id] || 0}`}
             edit={effectiveSegmentEditMap[segment.id]}
@@ -914,6 +1051,7 @@ export function TranscriptMarkdown({
             isHighlighted={highlightedEditSegmentId === segment.id}
             isBackchannel={effectiveBackchannelIds.has(segment.id)}
             jobId={jobId}
+            onResetOrder={resetSegmentOrder}
             onJumpToPreview={handleJumpToPreview}
             onLocalEditChange={updateLocalSegmentEdit}
             onPlay={handlePlaySegment}
@@ -938,6 +1076,7 @@ const SEGMENT_SWIPE_THRESHOLD_PX = 72;
 const SEGMENT_SWIPE_MAX_OFFSET_PX = 100;
 
 type SegmentEditFormProps = {
+  onResetOrder: (segmentId: string) => void;
   edit?: SegmentEdit;
   isBackchannel: boolean;
   isHighlighted: boolean;
@@ -945,10 +1084,10 @@ type SegmentEditFormProps = {
   onJumpToPreview: (segmentId: string) => void;
   onLocalEditChange: (
     segmentId: string,
-    updater: (current: SegmentEdit | undefined) => SegmentEdit,
+    updater: (current: SegmentEdit | undefined) => ContentEdit,
   ) => void;
   onPlay: (segment: TranscriptSegment) => void;
-  onSaveCommit: (segmentId: string, savedEdit: SegmentEdit) => void;
+  onSaveCommit: (segmentId: string, savedEdit: ContentEdit) => void;
   onUnsavedChange: (segmentId: string, isUnsaved: boolean) => void;
   playbackStatus: "preparing" | "playing" | null;
   segment: TranscriptSegment;
@@ -957,6 +1096,7 @@ type SegmentEditFormProps = {
 };
 
 const SegmentEditForm = memo(function SegmentEditForm({
+  onResetOrder,
   edit,
   isBackchannel,
   isHighlighted,
@@ -1005,6 +1145,7 @@ const SegmentEditForm = memo(function SegmentEditForm({
   const [textValue, setTextValue] = useState(effectiveText);
   const [speakerValue, setSpeakerValue] = useState(effectiveSpeakerLabel);
   const [skippedValue, setSkippedValue] = useState(isSkipped);
+  const [previousIsSkipped, setPreviousIsSkipped] = useState(isSkipped);
   const speakerName = speakerNames[speakerValue] || speakerValue;
   const hasSavedEdit = savedEditedText !== null || savedSpeakerOverride !== null;
   const savedText = savedEditedText ?? segment.text;
@@ -1031,9 +1172,10 @@ const SegmentEditForm = memo(function SegmentEditForm({
 
   // Skip state can also change from the preview's x button; follow the parent
   // edit map instead of remounting the whole form.
-  useEffect(() => {
+  if (previousIsSkipped !== isSkipped) {
+    setPreviousIsSkipped(isSkipped);
     setSkippedValue(isSkipped);
-  }, [isSkipped]);
+  }
 
   function updateTextValue(nextText: string) {
     setTextValue(nextText);
@@ -1061,7 +1203,7 @@ const SegmentEditForm = memo(function SegmentEditForm({
     speakerRequestIdRef.current = requestId;
     const clientStartedAt = performance.now();
     const previousSpeakerLabel = speakerValue;
-    const previousEdit: SegmentEdit = {
+    const previousEdit: ContentEdit = {
       editedText: savedEditedText,
       speakerOverride: savedSpeakerOverride,
       isSkipped: skippedValue,
@@ -1154,7 +1296,7 @@ const SegmentEditForm = memo(function SegmentEditForm({
     skipRequestIdRef.current = requestId;
     const clientStartedAt = performance.now();
     const previousSkipped = skippedValue;
-    const previousEdit: SegmentEdit = {
+    const previousEdit: ContentEdit = {
       editedText: savedEditedText,
       speakerOverride: savedSpeakerOverride,
       isSkipped: previousSkipped,
@@ -1256,7 +1398,7 @@ const SegmentEditForm = memo(function SegmentEditForm({
     const previousSkipped = skippedValue;
     const previousSavedEditedText = savedEditedText;
     const previousSavedSpeakerOverride = savedSpeakerOverride;
-    const previousEdit: SegmentEdit = {
+    const previousEdit: ContentEdit = {
       editedText: previousSavedEditedText,
       speakerOverride: previousSavedSpeakerOverride,
       isSkipped: previousSkipped,
@@ -1569,6 +1711,12 @@ const SegmentEditForm = memo(function SegmentEditForm({
         </p>
       ) : null}
 
+      {edit?.sortKey != null ? (
+        <div className="mt-3 flex items-center gap-3 text-sm text-teal-700">
+          <span>移動済み</span>
+          <button type="button" onClick={() => onResetOrder(segment.id)} className="underline disabled:opacity-50">時系列の位置に戻す</button>
+        </div>
+      ) : null}
       <div className="mt-3 flex flex-wrap items-center gap-3">
         <button
           type="submit"
@@ -1749,17 +1897,13 @@ function useSwipeSegmentAction({
 }
 
 function useStableStringArray(value: string[]) {
-  const ref = useRef(value);
-
-  if (
-    ref.current !== value &&
-    (ref.current.length !== value.length ||
-      value.some((item, index) => item !== ref.current[index]))
-  ) {
-    ref.current = value;
+  const [stable, setStable] = useState(value);
+  if (stable !== value && (stable.length !== value.length ||
+      value.some((item, index) => item !== stable[index]))) {
+    setStable(value);
+    return value;
   }
-
-  return ref.current;
+  return stable;
 }
 
 function isInteractiveSwipeTarget(target: EventTarget) {
@@ -1777,7 +1921,7 @@ function buildEffectiveSegments(
   segments: TranscriptSegment[],
   segmentEdits: SegmentEditMap,
 ) {
-  return segments.flatMap((segment) => {
+  return orderSegmentsForDisplay(segments, segmentEdits).flatMap((segment) => {
     const edit = segmentEdits[segment.id];
 
     if (edit?.isSkipped) {
@@ -1802,12 +1946,13 @@ function setSegmentSkipInEditMap(
   const currentEdit = segmentEdits[segmentId];
   const nextEdit: SegmentEdit = {
     editedText: currentEdit?.editedText ?? null,
+    sortKey: currentEdit?.sortKey ?? null,
     speakerOverride: currentEdit?.speakerOverride ?? null,
     isSkipped,
   };
   const nextSegmentEdits = { ...segmentEdits };
 
-  if (!nextEdit.editedText && !nextEdit.speakerOverride && !nextEdit.isSkipped) {
+  if (!nextEdit.editedText && !nextEdit.speakerOverride && !nextEdit.isSkipped && nextEdit.sortKey === null) {
     delete nextSegmentEdits[segmentId];
   } else {
     nextSegmentEdits[segmentId] = nextEdit;
@@ -1956,4 +2101,28 @@ function debugSegmentSaveMetric(
 
 function getSegmentPreviewDomId(segmentId: string) {
   return `preview-segment-${segmentId}`;
+}
+
+function applySegmentOrder(current: SegmentEditMap, updates: OrderUpdate[]): SegmentEditMap {
+  const next = { ...current };
+  for (const { segmentId, sortKey } of updates) {
+    next[segmentId] = { ...(current[segmentId] ?? { editedText: null, speakerOverride: null, isSkipped: false }), sortKey };
+  }
+  return next;
+}
+
+function getInlineDropPlacement(element: HTMLElement, x: number, y: number): "before" | "after" {
+  const rects = Array.from(element.getClientRects()).filter((rect) => rect.width > 0);
+  if (!rects.length) return "before";
+  // Accumulate line-fragment widths, since a wrapping inline's bounding box includes empty space.
+  let nearest = 0;
+  let distance = Infinity;
+  rects.forEach((rect, index) => {
+    const delta = Math.max(rect.top - y, y - rect.bottom, 0);
+    if (delta < distance) { nearest = index; distance = delta; }
+  });
+  const total = rects.reduce((sum, rect) => sum + rect.width, 0);
+  const preceding = rects.slice(0, nearest).reduce((sum, rect) => sum + rect.width, 0);
+  const progress = preceding + Math.max(0, Math.min(rects[nearest].width, x - rects[nearest].left));
+  return progress < total / 2 ? "before" : "after";
 }

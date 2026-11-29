@@ -1,5 +1,7 @@
 import "server-only";
 
+import { orderSegmentsForDisplay } from "@/lib/segment-order";
+
 import {
   buildTranscriptBlocks,
   buildTranscriptMarkdown,
@@ -245,7 +247,7 @@ async function loadEffectiveSegments({
 
   return {
     segmentEdits,
-    segments: segments
+    segments: orderSegmentsForDisplay(segments, segmentEdits)
     .map((segment): TranscriptSegment | null => {
       const edit = segmentEdits[segment.id];
 
