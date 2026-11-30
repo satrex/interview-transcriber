@@ -130,8 +130,8 @@ export function TranscriptMarkdown({
     segmentId: string;
   } | null>(null);
   const [previewSpeakerMenuId, setPreviewSpeakerMenuId] = useState<string | null>(null);
-  const previewSpeakerMenuRef = useRef<HTMLSpanElement | null>(null);
-  const previewSpeakerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previewSpeakerMenuRef = useRef<HTMLDivElement | null>(null);
+  const [previewMenuPosition, setPreviewMenuPosition] = useState({ x: 0, y: 0 });
   const previewSpeakerPendingRef = useRef(new Set<string>());
   const [previewSpeakerPendingIds, setPreviewSpeakerPendingIds] = useState<Record<string, boolean>>({});
   const [speakerToast, setSpeakerToast] = useState<{
@@ -148,43 +148,58 @@ export function TranscriptMarkdown({
   useEffect(() => {
     if (!previewSpeakerMenuId) return;
     const menu = previewSpeakerMenuRef.current;
-    const button = previewSpeakerButtonRef.current;
-    if (!menu || !button) return;
+    if (!menu) return;
 
-    // Inline segments can wrap across lines; anchor to the actual button rect.
-    function positionMenu() {
-      if (!menu || !button) return;
-      const anchor = button.getBoundingClientRect();
-      menu.style.maxHeight = `${Math.max(0, window.innerHeight - 16)}px`;
-      const rect = menu.getBoundingClientRect();
-      menu.style.left = `${Math.max(8, Math.min(anchor.right - rect.width, window.innerWidth - rect.width - 8))}px`;
-      menu.style.top = `${Math.max(8, Math.min(anchor.bottom + 4, window.innerHeight - rect.height - 8))}px`;
+    menu.style.maxHeight = `${Math.max(0, window.innerHeight - 16)}px`;
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(previewMenuPosition.x, window.innerWidth - rect.width - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(previewMenuPosition.y, window.innerHeight - rect.height - 8))}px`;
+    menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+    function closeMenu() {
+      setPreviewSpeakerMenuId(null);
     }
-    positionMenu();
-    menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
     function closeOutside(event: PointerEvent) {
-      if (event.target instanceof Node && !menu?.contains(event.target) && !button?.contains(event.target)) {
-        setPreviewSpeakerMenuId(null);
-      }
+      if (event.target instanceof Node && !menu?.contains(event.target)) closeMenu();
     }
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key === "Escape") {
         event.preventDefault();
-        setPreviewSpeakerMenuId(null);
-        button?.focus();
+        closeMenu();
+        document.getElementById(getSegmentPreviewDomId(previewSpeakerMenuId!))
+          ?.querySelector<HTMLAnchorElement>("a")?.focus({ preventScroll: true });
       }
+    }
+    function closeOnScroll(event: Event) {
+      // Keep a long speaker list scrollable without closing its own menu.
+      if (event.target instanceof Node && menu?.contains(event.target)) return;
+      closeMenu();
     }
     document.addEventListener("pointerdown", closeOutside);
     document.addEventListener("keydown", closeOnEscape);
-    window.addEventListener("resize", positionMenu);
-    window.addEventListener("scroll", positionMenu, true);
+    window.addEventListener("resize", closeMenu);
+    window.addEventListener("scroll", closeOnScroll, true);
     return () => {
       document.removeEventListener("pointerdown", closeOutside);
       document.removeEventListener("keydown", closeOnEscape);
-      window.removeEventListener("resize", positionMenu);
-      window.removeEventListener("scroll", positionMenu, true);
+      window.removeEventListener("resize", closeMenu);
+      window.removeEventListener("scroll", closeOnScroll, true);
     };
-  }, [previewSpeakerMenuId]);
+  }, [previewSpeakerMenuId, previewMenuPosition]);
+
+  function handlePreviewContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+    const selection = window.getSelection();
+    const segment = event.target instanceof Element
+      ? event.target.closest<HTMLElement>("[data-order-segment]") : null;
+    if ((selection && !selection.isCollapsed) || !segment || !event.currentTarget.contains(segment)) return;
+    event.preventDefault();
+    const rect = segment.getBoundingClientRect();
+    const keyboardPosition = event.clientX === 0 && event.clientY === 0;
+    setPreviewMenuPosition({
+      x: keyboardPosition ? rect.left : event.clientX,
+      y: keyboardPosition ? rect.bottom : event.clientY,
+    });
+    setPreviewSpeakerMenuId(segment.dataset.orderSegment!);
+  }
 
   const [isPunctuating, setIsPunctuating] = useState(false);
   const [punctuationProgress, setPunctuationProgress] = useState<{
@@ -328,6 +343,12 @@ export function TranscriptMarkdown({
       ),
     [backchannelMode, effectiveBackchannelIds, effectiveSegments, speakerNames],
   );
+  const previewMenuSegment = previewSpeakerMenuId
+    ? previewBlocks.flatMap((block) => block.segments).find((segment) => segment.id === previewSpeakerMenuId)
+    : undefined;
+  // Clear stale selection during reconciliation so a hidden segment cannot reopen its menu later.
+  if (previewSpeakerMenuId && !previewMenuSegment) setPreviewSpeakerMenuId(null);
+
   const safeExportBaseName = buildSafeFileName(exportBaseName);
   const unsavedSegmentIds = useMemo(
     () =>
@@ -986,12 +1007,14 @@ export function TranscriptMarkdown({
         <h3 className="text-lg font-semibold text-zinc-950">Markdown preview</h3>
         <p className="mt-1 text-sm text-zinc-500">
           skipされたsegmentは出力から省略し、編集済みsegmentはedited_textを使います。
+          セグメントを右クリックすると話者変更・スキップができます。
         </p>
       </div>
 
       <div
         className="mt-6 min-h-64 rounded-md border border-zinc-200 bg-white p-4 text-sm leading-7 text-zinc-900"
         aria-label="Markdown preview"
+        onContextMenu={handlePreviewContextMenu}
         onDragStart={handleOrderDragStart}
         onDragOver={handleOrderDragOver}
         onDrop={handleOrderDrop}
@@ -1032,11 +1055,13 @@ export function TranscriptMarkdown({
                     draggable
                     data-order-segment={segment.id}
                     data-order-moved={effectiveSegmentEditMap[segment.id]?.sortKey != null ? "true" : undefined}
-                    className={`group/preview-segment relative inline scroll-mt-6 rounded-sm transition ${
-                      activeReturnHighlightSegmentId === segment.id ||
+                    className={`inline box-decoration-clone scroll-mt-6 rounded-sm transition ${
+                      previewSpeakerMenuId === segment.id
+                        ? "bg-sky-100 ring-2 ring-sky-400"
+                        : activeReturnHighlightSegmentId === segment.id ||
                       highlightedPreviewSegmentId === segment.id
-                        ? "bg-amber-100 ring-2 ring-amber-300"
-                        : ""
+                        ? "bg-amber-100 ring-2 ring-amber-300 hover:bg-amber-100"
+                        : "hover:bg-sky-50"
                     }`}
                   >
                     {splitPreviewSentences(segment.text).map((sentence, idx) => (
@@ -1046,6 +1071,7 @@ export function TranscriptMarkdown({
                         href={`#${getSegmentEditDomId(segment.id)}`}
                         onClick={(event) => {
                           event.preventDefault();
+                          if (event.ctrlKey || event.button !== 0) return;
                           jumpToSegment(segment.id, "edit");
                         }}
                         className="underline decoration-zinc-300 decoration-1 underline-offset-2 text-zinc-900 hover:bg-amber-50"
@@ -1066,6 +1092,7 @@ export function TranscriptMarkdown({
                         type="button"
                         onClick={(event) => {
                           event.preventDefault();
+                          if (event.ctrlKey || event.button !== 0) return;
                           jumpToSegment(segment.id, "edit");
                         }}
                         className="mr-1 rounded-sm bg-rose-100 px-1.5 py-0.5 text-xs font-medium text-rose-900"
@@ -1074,68 +1101,6 @@ export function TranscriptMarkdown({
                         語尾かぶり疑い
                       </button>
                     ) : null}
-                    <button
-                      ref={previewSpeakerMenuId === segment.id ? previewSpeakerButtonRef : undefined}
-                      type="button"
-                      aria-label="このセグメントの話者を変更"
-                      aria-haspopup="menu"
-                      aria-expanded={previewSpeakerMenuId === segment.id}
-                      disabled={Boolean(previewSpeakerPendingIds[segment.id])}
-                      draggable
-                      onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        setPreviewSpeakerMenuId((current) => current === segment.id ? null : segment.id);
-                      }}
-                      className={`absolute right-6 top-0 z-10 inline-flex h-5 items-center whitespace-nowrap justify-center rounded-full border border-zinc-200 bg-white/95 px-2 text-xs font-semibold leading-none text-zinc-500 shadow-sm transition hover:text-zinc-900 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-amber-300 disabled:cursor-not-allowed disabled:text-zinc-300 group-hover/preview-segment:opacity-100 group-focus-within/preview-segment:opacity-100 ${previewSpeakerMenuId === segment.id ? "opacity-100" : "opacity-0"}`}
-                    >
-                      話者
-                    </button>
-                    {previewSpeakerMenuId === segment.id ? (
-                      <span
-                        ref={previewSpeakerMenuRef}
-                        role="menu"
-                        aria-label="話者を選択"
-                        draggable
-                        onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
-                        onClick={(event) => { event.preventDefault(); event.stopPropagation(); }}
-                        className="fixed z-50 block w-56 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-sm leading-6 shadow-lg"
-                      >
-                        {speakerLabels.map((label) => (
-                          <button
-                            key={label}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={label === segment.speakerLabel}
-                            disabled={label === segment.speakerLabel}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              void savePreviewSpeaker(segment.id, label);
-                            }}
-                            className="block w-full rounded-sm px-2 py-1 text-left break-words hover:bg-amber-50 focus:bg-amber-50 focus:outline-none focus:ring-2 focus:ring-amber-300 disabled:text-zinc-400"
-                          >
-                            {label === segment.speakerLabel ? "✓ " : ""}
-                            {speakerNames[label] ? `${speakerNames[label]} (${label})` : label}
-                          </button>
-                        ))}
-                      </span>
-                    ) : null}
-                    <button
-                      type="button"
-                      aria-label="このセグメントをスキップ"
-                      title="このセグメントをスキップ"
-                      disabled={Boolean(previewSkipPendingIds[segment.id])}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        void skipPreviewSegment(segment.id);
-                      }}
-                      className="absolute right-0 top-0 z-10 inline-flex size-5 items-center justify-center rounded-full border border-zinc-200 bg-white/95 text-xs font-semibold leading-none text-zinc-400 opacity-0 shadow-sm transition hover:border-red-200 hover:text-red-600 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-red-200 disabled:cursor-not-allowed disabled:text-zinc-300 group-hover/preview-segment:opacity-100 group-focus-within/preview-segment:opacity-100"
-                    >
-                      x
-                    </button>
                     {" "}
                   </span>
                 ))}
@@ -1158,6 +1123,44 @@ export function TranscriptMarkdown({
           </div>
         ))}
       </div>
+
+      {previewMenuSegment ? (
+        <div
+          ref={previewSpeakerMenuRef}
+          role="menu"
+          aria-label="セグメントの操作"
+          style={{ left: previewMenuPosition.x, top: previewMenuPosition.y }}
+          className="fixed z-50 w-56 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-sm leading-6 text-zinc-900 shadow-lg"
+        >
+          {speakerLabels.map((label) => (
+            <button
+              key={label}
+              type="button"
+              role="menuitemradio"
+              aria-checked={label === previewMenuSegment.speakerLabel}
+              disabled={label === previewMenuSegment.speakerLabel || Boolean(previewSpeakerPendingIds[previewMenuSegment.id])}
+              onClick={() => void savePreviewSpeaker(previewMenuSegment.id, label)}
+              className="block w-full rounded-sm px-2 py-1 text-left break-words hover:bg-amber-50 focus:bg-amber-50 focus:outline-none focus:ring-2 focus:ring-amber-300 disabled:text-zinc-400"
+            >
+              {label === previewMenuSegment.speakerLabel ? "✓ " : ""}
+              {speakerNames[label] ? `${speakerNames[label]} (${label})` : label}
+            </button>
+          ))}
+          <div role="separator" className="my-1 border-t border-zinc-200" />
+          <button
+            type="button"
+            role="menuitem"
+            disabled={Boolean(previewSkipPendingIds[previewMenuSegment.id])}
+            onClick={() => {
+              setPreviewSpeakerMenuId(null);
+              void skipPreviewSegment(previewMenuSegment.id);
+            }}
+            className="block w-full rounded-sm px-2 py-1 text-left text-red-700 hover:bg-red-50 focus:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-300 disabled:text-zinc-400"
+          >
+            このセグメントをスキップ
+          </button>
+        </div>
+      ) : null}
 
       {speakerToast ? (
         <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg">
