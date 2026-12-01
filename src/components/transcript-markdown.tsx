@@ -17,6 +17,8 @@ import {
   punctuateProjectSegments,
   saveSegmentEdit,
   saveSegmentOrder,
+  saveSegmentSpeakers,
+  saveSegmentSkips,
   saveSegmentSpeaker,
   saveSegmentSkip,
   type SegmentEditActionState,
@@ -41,6 +43,12 @@ import {
 import { useSegmentAudioPlayback } from "./use-segment-audio-playback";
 
 import { computeSegmentMove, orderSegmentsForDisplay } from "@/lib/segment-order";
+
+import { selectSegmentRange } from "@/lib/segment-selection";
+
+type PreviewOperation =
+  | { kind: "speaker"; updates: Array<{ segmentId: string; speakerLabel: string }> }
+  | { kind: "skip"; segmentIds: string[]; isSkipped: boolean };
 
 type ContentEdit = Omit<SegmentEdit, "sortKey">;
 type OrderUpdate = { segmentId: string; sortKey: number | null };
@@ -77,7 +85,6 @@ export function TranscriptMarkdown({
   const punctuationToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
-  const skipToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const {
     audioErrorMessage,
     audioRef,
@@ -122,28 +129,35 @@ export function TranscriptMarkdown({
   // Export (copy/download) only needs the committed edits at click time, so a
   // ref avoids re-rendering every segment form on each save completion.
   const committedSegmentEditMapRef = useRef<SegmentEditMap>(segmentEdits);
-  const [previewSkipPendingIds, setPreviewSkipPendingIds] = useState<
-    Record<string, boolean>
-  >({});
-  const [skipToast, setSkipToast] = useState<{
-    error: string | null;
-    segmentId: string;
-  } | null>(null);
+  const [selectedPreviewIds, setSelectedPreviewIds] = useState<Set<string>>(new Set());
+  const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   const [previewSpeakerMenuId, setPreviewSpeakerMenuId] = useState<string | null>(null);
   const previewSpeakerMenuRef = useRef<HTMLDivElement | null>(null);
   const [previewMenuPosition, setPreviewMenuPosition] = useState({ x: 0, y: 0 });
-  const previewSpeakerPendingRef = useRef(new Set<string>());
-  const [previewSpeakerPendingIds, setPreviewSpeakerPendingIds] = useState<Record<string, boolean>>({});
-  const [speakerToast, setSpeakerToast] = useState<{
-    segmentId: string;
-    previousSpeakerLabel: string;
-    error: string | null;
+  const previewPendingRef = useRef(false);
+  const [previewPending, setPreviewPending] = useState(false);
+  const [previewToast, setPreviewToast] = useState<{
+    message: string; undo?: PreviewOperation;
   } | null>(null);
-  const speakerToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => () => {
-    if (speakerToastTimeoutRef.current) clearTimeout(speakerToastTimeoutRef.current);
+    if (previewToastTimeoutRef.current) clearTimeout(previewToastTimeoutRef.current);
   }, []);
+
+  function clearPreviewSelection() {
+    setSelectedPreviewIds(new Set());
+    setSelectionAnchorId(null);
+  }
+
+  useEffect(() => {
+    if (previewSpeakerMenuId) return;
+    function clearOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") clearPreviewSelection();
+    }
+    document.addEventListener("keydown", clearOnEscape);
+    return () => document.removeEventListener("keydown", clearOnEscape);
+  }, [previewSpeakerMenuId]);
 
   useEffect(() => {
     if (!previewSpeakerMenuId) return;
@@ -198,6 +212,7 @@ export function TranscriptMarkdown({
       x: keyboardPosition ? rect.left : event.clientX,
       y: keyboardPosition ? rect.bottom : event.clientY,
     });
+    if (!selectedPreviewIds.has(segment.dataset.orderSegment!)) clearPreviewSelection();
     setPreviewSpeakerMenuId(segment.dataset.orderSegment!);
   }
 
@@ -230,8 +245,7 @@ export function TranscriptMarkdown({
   function showOrderToast(error: string | null, undo: OrderUpdate[] = [], message = "セグメントを移動しました") {
     if (orderToastTimeoutRef.current) clearTimeout(orderToastTimeoutRef.current);
     setOrderToast({ error, undo, message });
-    setSkipToast(null);
-    setSpeakerToast(null);
+    setPreviewToast(null);
     orderToastTimeoutRef.current = setTimeout(() => setOrderToast(null), 5000);
   }
 
@@ -343,11 +357,44 @@ export function TranscriptMarkdown({
       ),
     [backchannelMode, effectiveBackchannelIds, effectiveSegments, speakerNames],
   );
-  const previewMenuSegment = previewSpeakerMenuId
-    ? previewBlocks.flatMap((block) => block.segments).find((segment) => segment.id === previewSpeakerMenuId)
-    : undefined;
-  // Clear stale selection during reconciliation so a hidden segment cannot reopen its menu later.
+  const visiblePreviewSegments = useMemo(() => previewBlocks.flatMap((block) => block.segments), [previewBlocks]);
+  const visiblePreviewIds = useMemo(() => visiblePreviewSegments.map((segment) => segment.id), [visiblePreviewSegments]);
+  const visiblePreviewIdSet = useMemo(() => new Set(visiblePreviewIds), [visiblePreviewIds]);
+  // Reconcile hidden IDs so they cannot silently become selected again when restored.
+  if ([...selectedPreviewIds].some((id) => !visiblePreviewIdSet.has(id))) {
+    setSelectedPreviewIds(new Set([...selectedPreviewIds].filter((id) => visiblePreviewIdSet.has(id))));
+  }
+  if (selectionAnchorId && !visiblePreviewIdSet.has(selectionAnchorId)) setSelectionAnchorId(null);
+  const previewMenuSegment = visiblePreviewSegments.find((segment) => segment.id === previewSpeakerMenuId);
   if (previewSpeakerMenuId && !previewMenuSegment) setPreviewSpeakerMenuId(null);
+  const previewMenuSegments = previewMenuSegment
+    ? selectedPreviewIds.has(previewMenuSegment.id)
+      ? visiblePreviewSegments.filter((segment) => selectedPreviewIds.has(segment.id))
+      : [previewMenuSegment]
+    : [];
+
+  function handlePreviewClick(event: ReactMouseEvent<HTMLDivElement>) {
+    if (!event.metaKey && !event.ctrlKey && !event.shiftKey) return;
+    const segment = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-order-segment]") : null;
+    if (!segment || !event.currentTarget.contains(segment)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const id = segment.dataset.orderSegment!;
+    setPreviewSpeakerMenuId(null);
+    if (event.metaKey || event.ctrlKey) {
+      setSelectedPreviewIds((current) => {
+        const next = new Set(current);
+        if (next.has(id)) next.delete(id); else next.add(id);
+        return next;
+      });
+      setSelectionAnchorId(id);
+    } else {
+      const range = selectSegmentRange(visiblePreviewIds, selectionAnchorId, id);
+      setSelectedPreviewIds((current) => new Set([...current, ...range.segmentIds]));
+      setSelectionAnchorId(range.anchorId);
+    }
+  }
+
 
   const safeExportBaseName = buildSafeFileName(exportBaseName);
   const unsavedSegmentIds = useMemo(
@@ -429,9 +476,6 @@ export function TranscriptMarkdown({
 
   useEffect(() => {
     return () => {
-      if (skipToastTimeoutRef.current) {
-        clearTimeout(skipToastTimeoutRef.current);
-      }
       if (punctuationToastTimeoutRef.current) {
         clearTimeout(punctuationToastTimeoutRef.current);
       }
@@ -524,49 +568,6 @@ export function TranscriptMarkdown({
     },
     [],
   );
-
-  function updateSegmentSkipState(segmentId: string, isSkipped: boolean) {
-    setEffectiveSegmentEditMap((current) =>
-      setSegmentSkipInEditMap(current, segmentId, isSkipped),
-    );
-    committedSegmentEditMapRef.current = setSegmentSkipInEditMap(
-      committedSegmentEditMapRef.current,
-      segmentId,
-      isSkipped,
-    );
-  }
-
-  function setPreviewSkipPending(segmentId: string, isPending: boolean) {
-    setPreviewSkipPendingIds((current) => {
-      if (Boolean(current[segmentId]) === isPending) {
-        return current;
-      }
-
-      const next = { ...current };
-
-      if (isPending) {
-        next[segmentId] = true;
-      } else {
-        delete next[segmentId];
-      }
-
-      return next;
-    });
-  }
-
-  function showSkipToast(segmentId: string, error: string | null = null) {
-    if (skipToastTimeoutRef.current) {
-      clearTimeout(skipToastTimeoutRef.current);
-    }
-
-    setOrderToast(null);
-    setSpeakerToast(null);
-    setSkipToast({ error, segmentId });
-    skipToastTimeoutRef.current = setTimeout(() => {
-      setSkipToast(null);
-      skipToastTimeoutRef.current = null;
-    }, 5000);
-  }
 
   function showPunctuationToast(message: string, error = false) {
     if (punctuationToastTimeoutRef.current) {
@@ -687,117 +688,75 @@ export function TranscriptMarkdown({
     }
   }
 
-  function showSpeakerToast(segmentId: string, previousSpeakerLabel: string, error: string | null = null) {
-    if (speakerToastTimeoutRef.current) clearTimeout(speakerToastTimeoutRef.current);
-    setSkipToast(null);
+  function showPreviewToast(message: string, undo?: PreviewOperation) {
+    if (previewToastTimeoutRef.current) clearTimeout(previewToastTimeoutRef.current);
     setOrderToast(null);
-    setSpeakerToast({ segmentId, previousSpeakerLabel, error });
-    speakerToastTimeoutRef.current = setTimeout(() => setSpeakerToast(null), 5000);
+    setPreviewToast({ message, undo });
+    previewToastTimeoutRef.current = setTimeout(() => setPreviewToast(null), 5000);
   }
 
-  async function savePreviewSpeaker(segmentId: string, speakerLabel: string, isUndo = false) {
+  async function persistPreviewOperation(operation: PreviewOperation, isUndo = false) {
+    if (previewPendingRef.current) return;
     setPreviewSpeakerMenuId(null);
-    const segment = segments.find((item) => item.id === segmentId);
-    if (!segment || previewSpeakerPendingRef.current.has(segmentId)) return;
-    const previousOverride = effectiveSegmentEditMap[segmentId]?.speakerOverride ?? null;
-    const previousSpeakerLabel = previousOverride ?? segment.speakerLabel;
-    if (speakerLabel === previousSpeakerLabel) return;
-    previewSpeakerPendingRef.current.add(segmentId);
-    setPreviewSpeakerPendingIds((current) => ({ ...current, [segmentId]: true }));
-    if (isUndo) setSpeakerToast(null);
-    const updateSpeaker = (speakerOverride: string | null) => {
-      updateLocalSegmentEdit(segmentId, (current) => ({
-        editedText: current?.editedText ?? null,
-        isSkipped: current?.isSkipped ?? false,
-        speakerOverride,
-      }));
-    };
-    updateSpeaker(speakerLabel === segment.speakerLabel ? null : speakerLabel);
-    try {
-      const formData = new FormData();
-      formData.set("jobId", jobId);
-      formData.set("segmentId", segmentId);
-      formData.set("speakerLabel", speakerLabel);
-      const result = await saveSegmentSpeaker(formData);
-      if (!result.success || result.savedSpeakerOverride === undefined) {
-        throw new Error(result.error || "話者の保存に失敗しました。");
+    const ids = operation.kind === "speaker" ? operation.updates.map((update) => update.segmentId) : operation.segmentIds;
+    if (!ids.length) return;
+    if (ids.length > 200) {
+      showPreviewToast("一度に変更できるのは 200 件までです。");
+      return;
+    }
+    const originals = new Map(segments.map((segment) => [segment.id, segment]));
+    const previous = ids.map((id) => ({ id,
+      speakerOverride: effectiveSegmentEditMap[id]?.speakerOverride ?? null,
+      isSkipped: effectiveSegmentEditMap[id]?.isSkipped ?? false,
+    }));
+    const undo: PreviewOperation = operation.kind === "speaker"
+      ? { kind: "speaker", updates: previous.map((item) => ({ segmentId: item.id,
+          speakerLabel: item.speakerOverride ?? originals.get(item.id)!.speakerLabel })) }
+      // Only visible (unskipped) segments can enter a skip operation.
+      : { kind: "skip", segmentIds: ids, isSkipped: !operation.isSkipped };
+    const changes = operation.kind === "speaker"
+      ? operation.updates.map(({ segmentId, speakerLabel }) => ({ id: segmentId,
+          speakerOverride: speakerLabel === originals.get(segmentId)?.speakerLabel ? null : speakerLabel }))
+      : ids.map((id) => ({ id, isSkipped: operation.isSkipped }));
+    const apply = (map: SegmentEditMap, values: Array<{ id: string; speakerOverride?: string | null; isSkipped?: boolean }>) => {
+      const next = { ...map };
+      for (const { id, ...value } of values) {
+        next[id] = { ...(map[id] ?? { editedText: null, speakerOverride: null, isSkipped: false, sortKey: null }), ...value };
       }
-      updateSpeaker(result.savedSpeakerOverride);
-      const committed = committedSegmentEditMapRef.current[segmentId];
-      commitLocalSegmentEdit(segmentId, {
-        editedText: committed?.editedText ?? null,
-        isSkipped: committed?.isSkipped ?? false,
-        speakerOverride: result.savedSpeakerOverride,
-      });
-      if (!isUndo) showSpeakerToast(segmentId, previousSpeakerLabel);
+      return next;
+    };
+    previewPendingRef.current = true;
+    setPreviewPending(true);
+    setPreviewToast(null);
+    setEffectiveSegmentEditMap((current) => apply(current, changes));
+    try {
+      let savedChanges = changes;
+      if (operation.kind === "speaker") {
+        const result = await saveSegmentSpeakers({ jobId, updates: operation.updates });
+        if (!result.success || !result.savedSpeakerOverrides) throw new Error(result.error || "話者の保存に失敗しました。");
+        const overrides = result.savedSpeakerOverrides;
+        savedChanges = ids.map((id) => ({ id, speakerOverride: overrides[id] }));
+      } else {
+        const result = await saveSegmentSkips({ jobId, segmentIds: ids, isSkipped: operation.isSkipped });
+        if (!result.success) throw new Error(result.error || "スキップの保存に失敗しました。");
+      }
+      setEffectiveSegmentEditMap((current) => apply(current, savedChanges));
+      committedSegmentEditMapRef.current = apply(committedSegmentEditMapRef.current, savedChanges);
+      clearPreviewSelection();
+      if (!isUndo) showPreviewToast(operation.kind === "speaker"
+        ? ids.length === 1 ? "話者を変更しました" : `${ids.length} 件の話者を変更しました`
+        : ids.length === 1 ? "セグメントをスキップしました" : `${ids.length} 件をスキップしました`, undo);
     } catch (error) {
-      updateSpeaker(previousOverride);
-      showSpeakerToast(segmentId, previousSpeakerLabel, error instanceof Error ? error.message : "話者の保存に失敗しました。");
+      // Roll back only this operation's field; preserve text, order, and other edits made while awaiting save.
+      const rollback = previous.map((item) => operation.kind === "speaker"
+        ? { id: item.id, speakerOverride: item.speakerOverride }
+        : { id: item.id, isSkipped: item.isSkipped });
+      setEffectiveSegmentEditMap((current) => apply(current, rollback));
+      showPreviewToast(error instanceof Error ? error.message : "保存に失敗しました。");
     } finally {
-      previewSpeakerPendingRef.current.delete(segmentId);
-      setPreviewSpeakerPendingIds((current) => {
-        const next = { ...current };
-        delete next[segmentId];
-        return next;
-      });
+      previewPendingRef.current = false;
+      setPreviewPending(false);
     }
-  }
-
-  async function savePreviewSkipState(segmentId: string, isSkipped: boolean) {
-    const formData = new FormData();
-
-    formData.set("jobId", jobId);
-    formData.set("segmentId", segmentId);
-    formData.set("isSkipped", String(isSkipped));
-
-    return saveSegmentSkip({ error: null, success: false }, formData);
-  }
-
-  async function skipPreviewSegment(segmentId: string) {
-    if (previewSkipPendingIds[segmentId]) {
-      return;
-    }
-
-    setPreviewSkipPending(segmentId, true);
-    updateSegmentSkipState(segmentId, true);
-
-    const result = await savePreviewSkipState(segmentId, true);
-
-    setPreviewSkipPending(segmentId, false);
-
-    if (!result.success) {
-      updateSegmentSkipState(segmentId, false);
-      showSkipToast(segmentId, result.error || "セグメントのスキップに失敗しました。");
-      return;
-    }
-
-    showSkipToast(segmentId);
-  }
-
-  async function undoPreviewSkip(segmentId: string) {
-    if (previewSkipPendingIds[segmentId]) {
-      return;
-    }
-
-    setPreviewSkipPending(segmentId, true);
-    updateSegmentSkipState(segmentId, false);
-
-    const result = await savePreviewSkipState(segmentId, false);
-
-    setPreviewSkipPending(segmentId, false);
-
-    if (!result.success) {
-      updateSegmentSkipState(segmentId, true);
-      showSkipToast(segmentId, result.error || "スキップ解除に失敗しました。");
-      return;
-    }
-
-    if (skipToastTimeoutRef.current) {
-      clearTimeout(skipToastTimeoutRef.current);
-      skipToastTimeoutRef.current = null;
-    }
-
-    setSkipToast(null);
   }
 
   const jumpToSegment = useCallback(
@@ -1007,7 +966,7 @@ export function TranscriptMarkdown({
         <h3 className="text-lg font-semibold text-zinc-950">Markdown preview</h3>
         <p className="mt-1 text-sm text-zinc-500">
           skipされたsegmentは出力から省略し、編集済みsegmentはedited_textを使います。
-          セグメントを右クリックすると話者変更・スキップができます。
+          セグメントを右クリックすると話者変更・スキップができます。⌘/Ctrl+クリック・Shift+クリックで複数選択できます。
         </p>
       </div>
 
@@ -1015,6 +974,12 @@ export function TranscriptMarkdown({
         className="mt-6 min-h-64 rounded-md border border-zinc-200 bg-white p-4 text-sm leading-7 text-zinc-900"
         aria-label="Markdown preview"
         onContextMenu={handlePreviewContextMenu}
+        onClickCapture={handlePreviewClick}
+        onMouseDownCapture={(event) => {
+          // Prevent native text selection from hiding the custom context menu after a range click.
+          if ((event.shiftKey || event.metaKey || event.ctrlKey) && event.target instanceof Element &&
+              event.target.closest("[data-order-segment]")) event.preventDefault();
+        }}
         onDragStart={handleOrderDragStart}
         onDragOver={handleOrderDragOver}
         onDrop={handleOrderDrop}
@@ -1023,6 +988,13 @@ export function TranscriptMarkdown({
           if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) clearOrderMarker();
         }}
       >
+        {selectedPreviewIds.size > 0 ? (
+          // Fixed, not in flow: inserting it must not shift the text under the pointer mid-selection.
+          <div className="fixed left-1/2 top-3 z-40 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center justify-between gap-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-950 shadow-lg">
+            <span>{selectedPreviewIds.size} 件選択中 — 右クリックで話者変更・スキップ</span>
+            <button type="button" className="shrink-0 underline" onClick={clearPreviewSelection}>選択を解除</button>
+          </div>
+        ) : null}
         {previewBlocks.map((block) => (
           <div key={block.segments[0].id} className="mb-4">
             <p className="mt-2 text-sm leading-8 text-zinc-700">
@@ -1056,7 +1028,7 @@ export function TranscriptMarkdown({
                     data-order-segment={segment.id}
                     data-order-moved={effectiveSegmentEditMap[segment.id]?.sortKey != null ? "true" : undefined}
                     className={`inline box-decoration-clone scroll-mt-6 rounded-sm transition ${
-                      previewSpeakerMenuId === segment.id
+                      selectedPreviewIds.has(segment.id) || previewSpeakerMenuId === segment.id
                         ? "bg-sky-100 ring-2 ring-sky-400"
                         : activeReturnHighlightSegmentId === segment.id ||
                       highlightedPreviewSegmentId === segment.id
@@ -1132,17 +1104,18 @@ export function TranscriptMarkdown({
           style={{ left: previewMenuPosition.x, top: previewMenuPosition.y }}
           className="fixed z-50 w-56 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-sm leading-6 text-zinc-900 shadow-lg"
         >
+          {previewMenuSegments.length > 1 ? <div className="px-2 py-1 font-semibold">{previewMenuSegments.length} 件のセグメント</div> : null}
           {speakerLabels.map((label) => (
             <button
               key={label}
               type="button"
               role="menuitemradio"
-              aria-checked={label === previewMenuSegment.speakerLabel}
-              disabled={label === previewMenuSegment.speakerLabel || Boolean(previewSpeakerPendingIds[previewMenuSegment.id])}
-              onClick={() => void savePreviewSpeaker(previewMenuSegment.id, label)}
+              aria-checked={previewMenuSegments.every((segment) => segment.speakerLabel === label)}
+              disabled={previewMenuSegments.every((segment) => segment.speakerLabel === label) || previewPending}
+              onClick={() => void persistPreviewOperation({ kind: "speaker", updates: previewMenuSegments.map((segment) => ({ segmentId: segment.id, speakerLabel: label })) })}
               className="block w-full rounded-sm px-2 py-1 text-left break-words hover:bg-amber-50 focus:bg-amber-50 focus:outline-none focus:ring-2 focus:ring-amber-300 disabled:text-zinc-400"
             >
-              {label === previewMenuSegment.speakerLabel ? "✓ " : ""}
+              {previewMenuSegments.every((segment) => segment.speakerLabel === label) ? "✓ " : ""}
               {speakerNames[label] ? `${speakerNames[label]} (${label})` : label}
             </button>
           ))}
@@ -1150,26 +1123,22 @@ export function TranscriptMarkdown({
           <button
             type="button"
             role="menuitem"
-            disabled={Boolean(previewSkipPendingIds[previewMenuSegment.id])}
+            disabled={previewPending}
             onClick={() => {
               setPreviewSpeakerMenuId(null);
-              void skipPreviewSegment(previewMenuSegment.id);
+              void persistPreviewOperation({ kind: "skip", segmentIds: previewMenuSegments.map((segment) => segment.id), isSkipped: true });
             }}
             className="block w-full rounded-sm px-2 py-1 text-left text-red-700 hover:bg-red-50 focus:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-300 disabled:text-zinc-400"
           >
-            このセグメントをスキップ
+            {previewMenuSegments.length > 1 ? `${previewMenuSegments.length} 件をスキップ` : "このセグメントをスキップ"}
           </button>
         </div>
       ) : null}
 
-      {speakerToast ? (
+      {previewToast ? (
         <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg">
-          <span>{speakerToast.error || "話者を変更しました"}</span>
-          {!speakerToast.error ? (
-            <button type="button" disabled={Boolean(previewSpeakerPendingIds[speakerToast.segmentId])} className="shrink-0 underline disabled:opacity-50" onClick={() => void savePreviewSpeaker(speakerToast.segmentId, speakerToast.previousSpeakerLabel, true)}>
-              元に戻す
-            </button>
-          ) : null}
+          <span>{previewToast.message}</span>
+          {previewToast.undo ? <button type="button" disabled={previewPending} className="shrink-0 underline disabled:opacity-50" onClick={() => void persistPreviewOperation(previewToast.undo!, true)}>元に戻す</button> : null}
         </div>
       ) : null}
 
@@ -1177,28 +1146,6 @@ export function TranscriptMarkdown({
         <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg">
           <span>{orderToast.error || orderToast.message}</span>
           {!orderToast.error && orderToast.undo.length > 0 ? <button type="button" disabled={orderPending} className="shrink-0 underline disabled:opacity-50" onClick={() => void persistSegmentOrder(orderToast.undo, true)}>元に戻す</button> : null}
-        </div>
-      ) : null}
-
-      {skipToast ? (
-        <div
-          className="fixed bottom-5 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-between gap-3 rounded-md border border-zinc-200 bg-zinc-950 px-4 py-3 text-sm text-white shadow-lg"
-          role="status"
-          aria-live="polite"
-        >
-          <span>
-            {skipToast.error || "セグメントをスキップしました"}
-          </span>
-          {skipToast.error ? null : (
-            <button
-              type="button"
-              onClick={() => void undoPreviewSkip(skipToast.segmentId)}
-              disabled={Boolean(previewSkipPendingIds[skipToast.segmentId])}
-              className="shrink-0 rounded-sm px-2 py-1 text-sm font-semibold text-white underline decoration-white/50 underline-offset-4 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:text-white/50"
-            >
-              元に戻す
-            </button>
-          )}
         </div>
       ) : null}
 
@@ -2128,29 +2075,6 @@ function buildEffectiveSegments(
       },
     ];
   });
-}
-
-function setSegmentSkipInEditMap(
-  segmentEdits: SegmentEditMap,
-  segmentId: string,
-  isSkipped: boolean,
-) {
-  const currentEdit = segmentEdits[segmentId];
-  const nextEdit: SegmentEdit = {
-    editedText: currentEdit?.editedText ?? null,
-    sortKey: currentEdit?.sortKey ?? null,
-    speakerOverride: currentEdit?.speakerOverride ?? null,
-    isSkipped,
-  };
-  const nextSegmentEdits = { ...segmentEdits };
-
-  if (!nextEdit.editedText && !nextEdit.speakerOverride && !nextEdit.isSkipped && nextEdit.sortKey === null) {
-    delete nextSegmentEdits[segmentId];
-  } else {
-    nextSegmentEdits[segmentId] = nextEdit;
-  }
-
-  return nextSegmentEdits;
 }
 
 function buildSpeakerLabelOptions(

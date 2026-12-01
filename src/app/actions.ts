@@ -1904,3 +1904,80 @@ export async function saveSegmentOrder(input: {
     return { error: error instanceof Error ? error.message : "並び順の保存に失敗しました。", success: false };
   }
 }
+
+export async function saveSegmentSpeakers(input: {
+  jobId: string;
+  updates: Array<{ segmentId: string; speakerLabel: string }>;
+}): Promise<{ success: boolean; error: string | null; savedSpeakerOverrides?: Record<string, string | null> }> {
+  if (!input || typeof input.jobId !== "string" || !input.jobId.trim() ||
+      !Array.isArray(input.updates) || input.updates.length < 1 || input.updates.length > 200 ||
+      input.updates.some((update) => !update || typeof update.segmentId !== "string" || !update.segmentId.trim() ||
+        typeof update.speakerLabel !== "string" || !update.speakerLabel.trim()) ||
+      new Set(input.updates.map((update) => update.segmentId)).size !== input.updates.length) {
+    return { success: false, error: "話者の更新内容が不正です（1〜200件、重複なし、話者が必要です）。" };
+  }
+  try {
+    const supabase = await createServerSupabaseClient();
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError || !user) return { success: false, error: "ログインが必要です。" };
+    const originalLabels = new Map<string, string>();
+    for (let offset = 0; offset < input.updates.length; offset += 100) {
+      const ids = input.updates.slice(offset, offset + 100).map((update) => update.segmentId);
+      const { data, error } = await supabase.from("transcription_segments")
+        .select("id, speaker_label").eq("job_id", input.jobId).in("id", ids);
+      if (error || !data || data.length !== ids.length) {
+        return { success: false, error: "指定したジョブのsegmentが見つかりません。" };
+      }
+      for (const segment of data) originalLabels.set(segment.id, segment.speaker_label);
+    }
+    const savedSpeakerOverrides = Object.fromEntries(input.updates.map(({ segmentId, speakerLabel }) =>
+      [segmentId, speakerLabel === originalLabels.get(segmentId) ? null : speakerLabel]));
+    // Keep every row's columns identical and omit unrelated edits so upsert preserves them.
+    const { error } = await supabase.from("transcription_segment_edits").upsert(
+      input.updates.map(({ segmentId }) => ({ segment_id: segmentId, job_id: input.jobId,
+        user_id: user.id, edited_speaker_label: savedSpeakerOverrides[segmentId] })),
+      { onConflict: "segment_id" },
+    );
+    if (error) return { success: false, error: `話者の保存に失敗しました: ${error.message}` };
+    return { success: true, error: null, savedSpeakerOverrides };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "話者の保存に失敗しました。" };
+  }
+}
+
+export async function saveSegmentSkips(input: {
+  jobId: string;
+  segmentIds: string[];
+  isSkipped: boolean;
+}): Promise<{ success: boolean; error: string | null }> {
+  if (!input || typeof input.jobId !== "string" || !input.jobId.trim() ||
+      typeof input.isSkipped !== "boolean" || !Array.isArray(input.segmentIds) ||
+      input.segmentIds.length < 1 || input.segmentIds.length > 200 ||
+      input.segmentIds.some((id) => typeof id !== "string" || !id.trim()) ||
+      new Set(input.segmentIds).size !== input.segmentIds.length) {
+    return { success: false, error: "スキップの更新内容が不正です（1〜200件、重複なし）。" };
+  }
+  try {
+    const supabase = await createServerSupabaseClient();
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError || !user) return { success: false, error: "ログインが必要です。" };
+    for (let offset = 0; offset < input.segmentIds.length; offset += 100) {
+      const ids = input.segmentIds.slice(offset, offset + 100);
+      const { data, error } = await supabase.from("transcription_segments")
+        .select("id").eq("job_id", input.jobId).in("id", ids);
+      if (error || !data || data.length !== ids.length) {
+        return { success: false, error: "指定したジョブのsegmentが見つかりません。" };
+      }
+    }
+    // Including text, order, or speaker columns here would overwrite independent edits.
+    const { error } = await supabase.from("transcription_segment_edits").upsert(
+      input.segmentIds.map((segmentId) => ({ segment_id: segmentId, job_id: input.jobId,
+        user_id: user.id, is_skipped: input.isSkipped })),
+      { onConflict: "segment_id" },
+    );
+    if (error) return { success: false, error: `スキップの保存に失敗しました: ${error.message}` };
+    return { success: true, error: null };
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "スキップの保存に失敗しました。" };
+  }
+}
