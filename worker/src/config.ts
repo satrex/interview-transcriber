@@ -1,6 +1,8 @@
-import "dotenv/config";
-
 export type WorkerConfig = {
+  transcriptionEngine: "scribe" | "openai";
+  elevenlabsApiKey: string;
+  elevenlabsModel: string;
+  elevenlabsTimeoutSeconds: number;
   supabaseUrl: string;
   supabaseServiceRoleKey: string;
   workerId: string;
@@ -26,85 +28,90 @@ export type WorkerConfig = {
   autoLevelEnabled: boolean;
 };
 
-export function loadConfig(): WorkerConfig {
+export function loadConfig(env: Record<string, string | undefined> = process.env): WorkerConfig {
+  const transcriptionEngine = parseTranscriptionEngine(env.TRANSCRIPTION_ENGINE);
   return {
-    supabaseUrl: requireEnv("SUPABASE_URL"),
-    supabaseServiceRoleKey: requireEnv("SUPABASE_SERVICE_ROLE_KEY"),
-    workerId: process.env.WORKER_ID || "local-worker",
-    tmpDir: process.env.WORKER_TMP_DIR || "/tmp/interview-transcriber",
-    ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
-    ffprobePath: process.env.FFPROBE_PATH || "ffprobe",
+    transcriptionEngine,
+    elevenlabsApiKey: transcriptionEngine === "scribe" ? requireEnv(env, "ELEVENLABS_API_KEY") : "",
+    elevenlabsModel: env.ELEVENLABS_MODEL || "scribe_v3",
+    elevenlabsTimeoutSeconds: parsePositiveInteger(env.ELEVENLABS_TIMEOUT_SECONDS, 300, "ELEVENLABS_TIMEOUT_SECONDS"),
+    supabaseUrl: requireEnv(env, "SUPABASE_URL"),
+    supabaseServiceRoleKey: requireEnv(env, "SUPABASE_SERVICE_ROLE_KEY"),
+    workerId: env.WORKER_ID || "local-worker",
+    tmpDir: env.WORKER_TMP_DIR || "/tmp/interview-transcriber",
+    ffmpegPath: env.FFMPEG_PATH || "ffmpeg",
+    ffprobePath: env.FFPROBE_PATH || "ffprobe",
     audioChunkSeconds: parsePositiveInteger(
-      process.env.AUDIO_CHUNK_SECONDS,
+      env.AUDIO_CHUNK_SECONDS,
       600,
       "AUDIO_CHUNK_SECONDS",
     ),
     diarizeFallbackSubchunkSeconds: parsePositiveInteger(
-      process.env.DIARIZE_FALLBACK_SUBCHUNK_SECONDS,
+      env.DIARIZE_FALLBACK_SUBCHUNK_SECONDS,
       75,
       "DIARIZE_FALLBACK_SUBCHUNK_SECONDS",
     ),
-    openaiApiKey: requireEnv("OPENAI_API_KEY"),
+    openaiApiKey: transcriptionEngine === "openai" ? requireEnv(env, "OPENAI_API_KEY") : "",
     openaiTranscriptionModel:
-      process.env.OPENAI_TRANSCRIPTION_MODEL || "gpt-4o-transcribe-diarize",
+      env.OPENAI_TRANSCRIPTION_MODEL || "gpt-4o-transcribe-diarize",
     openaiTranscriptionTimeoutSeconds: parsePositiveInteger(
-      process.env.OPENAI_TRANSCRIPTION_TIMEOUT_SECONDS,
+      env.OPENAI_TRANSCRIPTION_TIMEOUT_SECONDS,
       1200,
       "OPENAI_TRANSCRIPTION_TIMEOUT_SECONDS",
     ),
     ffmpegTimeoutSeconds: parsePositiveInteger(
-      process.env.FFMPEG_TIMEOUT_SECONDS,
+      env.FFMPEG_TIMEOUT_SECONDS,
       1800,
       "FFMPEG_TIMEOUT_SECONDS",
     ),
     downloadTimeoutSeconds: parsePositiveInteger(
-      process.env.WORKER_DOWNLOAD_TIMEOUT_SECONDS,
+      env.WORKER_DOWNLOAD_TIMEOUT_SECONDS,
       900,
       "WORKER_DOWNLOAD_TIMEOUT_SECONDS",
     ),
-    maxConcurrentJobs: parseMaxConcurrentJobs(process.env.MAX_CONCURRENT_JOBS),
+    maxConcurrentJobs: parseMaxConcurrentJobs(env.MAX_CONCURRENT_JOBS),
     lockTimeoutMinutes: parsePositiveInteger(
-      process.env.WORKER_LOCK_TIMEOUT_MINUTES,
+      env.WORKER_LOCK_TIMEOUT_MINUTES,
       30,
       "WORKER_LOCK_TIMEOUT_MINUTES",
     ),
     maxLockRefreshFailures: parsePositiveInteger(
-      process.env.WORKER_MAX_LOCK_REFRESH_FAILURES,
+      env.WORKER_MAX_LOCK_REFRESH_FAILURES,
       3,
       "WORKER_MAX_LOCK_REFRESH_FAILURES",
     ),
     maxAttempts: parsePositiveInteger(
-      process.env.WORKER_MAX_ATTEMPTS,
+      env.WORKER_MAX_ATTEMPTS,
       3,
       "WORKER_MAX_ATTEMPTS",
     ),
     pollIntervalMs: parsePositiveInteger(
-      process.env.WORKER_POLL_INTERVAL_MS,
+      env.WORKER_POLL_INTERVAL_MS,
       10_000,
       "WORKER_POLL_INTERVAL_MS",
     ),
     panRelabelEnabled: parseBoolean(
-      process.env.SPEAKER_PAN_RELABEL_ENABLED,
+      env.SPEAKER_PAN_RELABEL_ENABLED,
       true,
       "SPEAKER_PAN_RELABEL_ENABLED",
     ),
     speakerReferencesEnabled: parseBoolean(
-      process.env.SPEAKER_REFERENCES_ENABLED,
+      env.SPEAKER_REFERENCES_ENABLED,
       true,
       "SPEAKER_REFERENCES_ENABLED",
     ),
     autoLevelEnabled: parseBoolean(
-      process.env.AUTO_LEVEL_ENABLED,
+      env.AUTO_LEVEL_ENABLED,
       true,
       "AUTO_LEVEL_ENABLED",
     ),
     degradedRepairEnabled: parseBoolean(
-      process.env.DEGRADED_REPAIR_ENABLED,
+      env.DEGRADED_REPAIR_ENABLED,
       true,
       "DEGRADED_REPAIR_ENABLED",
     ),
     mixResplitEnabled: parseBoolean(
-      process.env.SPEAKER_MIX_RESPLIT_ENABLED,
+      env.SPEAKER_MIX_RESPLIT_ENABLED,
       false,
       "SPEAKER_MIX_RESPLIT_ENABLED",
     ),
@@ -121,8 +128,8 @@ function parseMaxConcurrentJobs(value: string | undefined) {
   return parsed;
 }
 
-function requireEnv(name: string) {
-  const value = process.env[name];
+function requireEnv(env: Record<string, string | undefined>, name: string) {
+  const value = env[name];
 
   if (!value) {
     throw new Error(`Missing required environment variable: ${name}`);
@@ -165,4 +172,10 @@ function parseBoolean(value: string | undefined, fallback: boolean, name: string
   }
 
   throw new Error(`${name} must be "true" or "false".`);
+}
+
+export function parseTranscriptionEngine(value: string | undefined): "scribe" | "openai" {
+  if (value === undefined) return "scribe";
+  if (value === "scribe" || value === "openai") return value;
+  throw new Error("TRANSCRIPTION_ENGINE must be scribe or openai.");
 }

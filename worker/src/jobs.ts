@@ -107,11 +107,13 @@ export async function updateJobProgress(
   job: TranscriptionJob,
   progress: number,
   skippedSegmentsCount?: number,
+  processedAudioSeconds?: number | null,
 ) {
   const updateValues: {
     locked_at: string;
     progress: number;
     skipped_segments_count?: number;
+    processed_audio_seconds?: number | null;
   } = {
     progress,
     locked_at: new Date().toISOString(),
@@ -119,6 +121,10 @@ export async function updateJobProgress(
 
   if (typeof skippedSegmentsCount === "number") {
     updateValues.skipped_segments_count = skippedSegmentsCount;
+  }
+
+  if (processedAudioSeconds !== undefined) {
+    updateValues.processed_audio_seconds = processedAudioSeconds;
   }
 
   const { data, error } = await retryTransientOperation(

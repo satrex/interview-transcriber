@@ -14,9 +14,10 @@ type TermDictionaryEntryRow = {
   sort_order: number;
 };
 
-export async function loadTermDictionaryPrompt(
+async function loadTermDictionaryEntries(
   supabase: SupabaseClient,
   job: TranscriptionJob,
+  limit?: number,
 ) {
   if (!job.term_dictionary_id) {
     return null;
@@ -41,30 +42,23 @@ export async function loadTermDictionaryPrompt(
       return null;
     }
 
-    const { data: entries, error: entriesError } = await supabase
+    let query = supabase
       .from("term_dictionary_entries")
       .select("term, reading, category, description, aliases, priority, sort_order")
       .eq("dictionary_id", job.term_dictionary_id)
       .eq("is_enabled", true)
       .order("sort_order", { ascending: true })
       .order("priority", { ascending: true })
-      .order("term", { ascending: true })
-      .limit(MAX_PROMPT_TERMS);
+      .order("term", { ascending: true });
+    if (limit !== undefined) query = query.limit(limit);
+    const { data: entries, error: entriesError } = await query;
 
     if (entriesError) {
       throw new Error(entriesError.message);
     }
 
-    const prompt = buildTermDictionaryPrompt((entries || []) as TermDictionaryEntryRow[]);
-
-    if (!prompt) {
-      return null;
-    }
-
-    console.log(
-      `[worker] loaded ${(entries || []).length} term dictionary hint(s) for job ${job.id}`,
-    );
-    return prompt;
+    console.log(`[worker] loaded ${(entries || []).length} term dictionary hint(s) for job ${job.id}`);
+    return (entries || []) as TermDictionaryEntryRow[];
   } catch (error) {
     console.warn(
       `[worker] failed to load term dictionary ${job.term_dictionary_id} for job ${job.id}; continuing without dictionary hints. ${error instanceof Error ? error.message : String(error)}`,
@@ -115,4 +109,33 @@ function truncateDescription(value: string) {
   }
 
   return `${value.slice(0, MAX_DESCRIPTION_CHARS)}...`;
+}
+
+export async function loadTermDictionaryPrompt(supabase: SupabaseClient, job: TranscriptionJob) {
+  const entries = await loadTermDictionaryEntries(supabase, job, MAX_PROMPT_TERMS);
+  return buildTermDictionaryPrompt(entries ?? []);
+}
+
+export function normalizeKeyterms(terms: string[]) {
+  const keyterms: string[] = [];
+  const seen = new Set<string>();
+  let droppedCount = 0;
+  for (const raw of terms) {
+    const term = raw.replace(/[<>{}\[\]\\]/g, "").replace(/\s+/g, " ").trim();
+    if (!term || [...term].length > 50 || term.split(" ").length > 5 || seen.has(term) || keyterms.length >= 100) {
+      droppedCount++;
+      continue;
+    }
+    seen.add(term);
+    keyterms.push(term);
+  }
+  return { keyterms, droppedCount };
+}
+
+export async function loadTermDictionaryKeyterms(supabase: SupabaseClient, job: TranscriptionJob) {
+  const entries = await loadTermDictionaryEntries(supabase, job);
+  // Aliases describe spellings to avoid; sending them would encourage those errors.
+  const result = normalizeKeyterms((entries ?? []).map((entry) => entry.term));
+  if (result.droppedCount) console.warn(`[worker] dropped ${result.droppedCount} dictionary keyterm(s)`);
+  return result.keyterms;
 }

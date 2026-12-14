@@ -109,10 +109,7 @@ export function buildSplitAudioArgs(options: Pick<SplitAudioOptions, "inputPath"
       "-vn",
       "-map",
       "0:a:0",
-      // Output -ac runs after filters; downmix first to match the measurement.
-      ...(Number.isFinite(options.gainDb) && options.gainDb! > 0
-        ? ["-af", `aformat=channel_layouts=mono,volume=${options.gainDb}dB,alimiter=limit=0.89:level=0`]
-        : []),
+      ...buildAudioFilterArgs(options.gainDb),
       "-ac",
       "1",
       "-ar",
@@ -129,4 +126,24 @@ export function buildSplitAudioArgs(options: Pick<SplitAudioOptions, "inputPath"
       "1",
       outputPattern,
     ];
+}
+
+function buildAudioFilterArgs(gainDb?: number): string[] {
+  // Output -ac runs after filters; downmix first to match the measurement.
+  return Number.isFinite(gainDb) && gainDb! > 0
+    ? ["-af", `aformat=channel_layouts=mono,volume=${gainDb}dB,alimiter=limit=0.89:level=0`]
+    : [];
+}
+
+export function buildScribeAudioArgs(options: { inputPath: string; outputPath: string; gainDb?: number }): string[] {
+  return ["-hide_banner", "-loglevel", "error", "-y", "-i", options.inputPath,
+    "-vn", "-map", "0:a:0", ...buildAudioFilterArgs(options.gainDb),
+    "-ac", "1", "-ar", "16000", "-c:a", "flac", options.outputPath];
+}
+
+export async function prepareScribeAudio(options: {
+  ffmpegPath: string; inputPath: string; outputPath: string; gainDb: number; timeoutMs: number;
+}) {
+  await execFileAsync(options.ffmpegPath, buildScribeAudioArgs(options),
+    { timeout: options.timeoutMs, killSignal: "SIGKILL" });
 }

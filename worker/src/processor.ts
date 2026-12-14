@@ -44,54 +44,10 @@ import { transcribeChunkWithDiarizeFallback } from "./diarize-fallback.js";
 import { repairDegradedRegions } from "./degraded-repair.js";
 import { formatErrorMessage } from "./retry.js";
 
-export class PermanentJobFailure extends Error {
-  readonly errorCode = "processing_error";
-  readonly processedAudioSeconds: number | null;
-
-  constructor(message: string, processedAudioSeconds: number | null = null) {
-    super(message);
-    this.name = "PermanentJobFailure";
-    this.processedAudioSeconds = processedAudioSeconds;
-  }
-}
-
-export class FinalJobFailure extends Error {
-  readonly errorCode: string;
-  readonly processedAudioSeconds: number | null;
-
-  constructor(
-    message: string,
-    options: {
-      cause?: unknown;
-      errorCode: string;
-      processedAudioSeconds: number | null;
-    },
-  ) {
-    super(message, { cause: options.cause });
-    this.name = "FinalJobFailure";
-    this.errorCode = options.errorCode;
-    this.processedAudioSeconds = options.processedAudioSeconds;
-  }
-}
-
-export class RetryableJobFailure extends Error {
-  readonly errorCode: string;
-  readonly processedAudioSeconds: number | null;
-
-  constructor(
-    message: string,
-    options: {
-      cause?: unknown;
-      errorCode: string;
-      processedAudioSeconds: number | null;
-    },
-  ) {
-    super(message, { cause: options.cause });
-    this.name = "RetryableJobFailure";
-    this.errorCode = options.errorCode;
-    this.processedAudioSeconds = options.processedAudioSeconds;
-  }
-}
+import { FinalJobFailure, PermanentJobFailure, RetryableJobFailure } from "./job-failures.js";
+export { FinalJobFailure, PermanentJobFailure, RetryableJobFailure } from "./job-failures.js";
+import { processScribeJob } from "./processor-scribe.js";
+import { ScribeTranscriptionError } from "./scribe.js";
 
 export async function processJob(
   supabase: SupabaseClient,
@@ -136,7 +92,7 @@ export async function processJob(
     );
     let panEnvelope: PanEnvelope | null = null;
 
-    if (config.panRelabelEnabled && firstAudioStream?.channels === 2) {
+    if (config.transcriptionEngine === "openai" && config.panRelabelEnabled && firstAudioStream?.channels === 2) {
       try {
         console.log(`[worker] extracting stereo pan envelope for job ${job.id}`);
         panEnvelope = await extractPanEnvelope({
@@ -153,7 +109,7 @@ export async function processJob(
         );
         panEnvelope = null;
       }
-    } else if (config.panRelabelEnabled) {
+    } else if (config.transcriptionEngine === "openai" && config.panRelabelEnabled) {
       console.log(
         `[worker] pan relabel skipped for job ${job.id}: first audio stream has ${firstAudioStream?.channels ?? "unknown"} channel(s)`,
       );
@@ -214,270 +170,260 @@ export async function processJob(
       );
     }
 
-    const openai = createOpenAIClient(
-      config.openaiApiKey,
-      config.openaiTranscriptionTimeoutSeconds,
-    );
-    const termDictionaryPrompt = await loadTermDictionaryPrompt(supabase, job);
-    if (termDictionaryPrompt) {
-      console.warn(
-        "[worker] term dictionary prompt generated but omitted because prompt is not supported for diarization models",
-      );
-    }
-    await assertJobClaimActive(supabase, job);
-    const savedSegments = await loadJobSegments(supabase, job.id);
-    const chunkDurationMatches =
-      job.audio_chunk_duration_sec === config.audioChunkSeconds;
-    const shouldRestartFromBeginning =
-      savedSegments.length === 0 || !chunkDurationMatches;
-    let resumeFromChunkIndex = 0;
-
-    if (shouldRestartFromBeginning) {
-      await clearJobSegments(supabase, job.id);
-      await updateJobProgress(supabase, job, job.progress, 0);
-    } else {
-      resumeFromChunkIndex =
-        Math.max(...savedSegments.map((segment) => segment.chunkIndex)) + 1;
-      console.log(
-        `[worker] resuming job ${job.id} from chunk ${resumeFromChunkIndex} (${new Set(savedSegments.map((segment) => segment.chunkIndex)).size} chunk(s) already saved)`,
-      );
-      await updateJobProgress(
-        supabase,
-        job,
-        calculateProgress(resumeFromChunkIndex, chunks.length),
-        0,
-      );
-    }
-
-    const restoredSegments = shouldRestartFromBeginning ? [] : savedSegments;
-
-    let totalSavedSegmentsCount = restoredSegments.length;
+    let totalSavedSegmentsCount = 0;
     let totalSkippedSegmentsCount = 0;
-    const allSegments: NormalizedSegment[] = restoredSegments.map((segment) => ({
-      ...segment,
-    }));
-    const usedDisplayLabels = new Set(restoredSegments.map((segment) => segment.speakerLabel));
-    const knownSpeakers: KnownSpeaker[] = [];
-    const apiNewLabelToDisplayLabel = new Map<string, string>();
-    let speakerReferencesEnabled = config.speakerReferencesEnabled;
-
-    if (!shouldRestartFromBeginning && speakerReferencesEnabled) {
-      const savedSegmentsByChunk = new Map<number, NormalizedSegment[]>();
-      for (const segment of allSegments) {
-        const chunkSegments = savedSegmentsByChunk.get(segment.chunkIndex) ?? [];
-        chunkSegments.push(segment);
-        savedSegmentsByChunk.set(segment.chunkIndex, chunkSegments);
-      }
-      for (const chunk of chunks) {
-        if (chunk.chunkIndex >= resumeFromChunkIndex) {
-          break;
-        }
-
-        await addSpeakerReferencesFromChunk({
-          config,
-          chunkPath: chunk.path,
-          chunkStartSec: chunk.chunkIndex * config.audioChunkSeconds,
-          outDir: `${downloaded.jobTmpDir}/speaker-references`,
-          knownSpeakers,
-          segments: savedSegmentsByChunk.get(chunk.chunkIndex) ?? [],
-          panEnvelope,
-          expectedSpeakerCount: job.expected_speaker_count,
-        });
-      }
-    }
-
-    for (const chunk of chunks) {
-      const chunkStartSec = chunk.chunkIndex * config.audioChunkSeconds;
-
-      if (chunk.chunkIndex < resumeFromChunkIndex) {
-        continue;
-      }
-
-      if (chunk.bytes > 25 * 1024 * 1024) {
-        throw new FinalJobFailure(
-          `Audio chunk ${chunk.chunkIndex} is ${chunk.bytes} bytes, which exceeds OpenAI's 25 MB file limit. AUDIO_CHUNK_SECONDS を下げてください。`,
-          {
-            errorCode: "processing_error",
-            processedAudioSeconds,
-          },
-        );
-      }
-
-      console.log(
-        `[worker] transcribing chunk ${chunk.chunkIndex} starting at ${chunkStartSec}s`,
-      );
-
-      await touchJobLock(supabase, job);
-
-      let chunkUsedFallback = false;
-      let transcribed: TranscribedChunk;
-      try {
-        transcribed = await transcribeChunkWithOptionalReferences({
-          openai,
-          model: config.openaiTranscriptionModel,
-          chunk,
-          chunkStartSec,
-          promptSuffix: termDictionaryPrompt,
-          knownSpeakers:
-            speakerReferencesEnabled && knownSpeakers.length > 0
-              ? knownSpeakers
-              : undefined,
-          disableReferences() {
-            speakerReferencesEnabled = false;
-          },
-        });
-      } catch (error) {
-        if (!isDiarizeContentFailure(error)) {
-          console.error(
-            `[worker] transcription API failed for job ${job.id} chunk ${chunk.chunkIndex}: ${formatErrorMessage(error)}`,
-          );
-          throw error;
-        }
-
-        console.warn(
-          `[worker] chunk ${chunk.chunkIndex} failed with 5xx; falling back to ${config.diarizeFallbackSubchunkSeconds}s sub-chunks. ${formatErrorMessage(error)}`,
-        );
-        transcribed = await transcribeChunkWithDiarizeFallback({
-          openai,
-          config,
-          job,
-          chunk,
-          chunkStartSec,
-          promptSuffix: termDictionaryPrompt,
-          fallbackDir: `${downloaded.jobTmpDir}/fallback`,
-          assertHealthy: () => heartbeat.assertHealthy(),
-        });
-        chunkUsedFallback = true;
-      }
-
-      let repairedRegions = 0;
-      if (config.degradedRepairEnabled) {
-        const repaired = await repairDegradedRegions({
-          openai, config, chunk, chunkStartSec,
-          segments: transcribed.segments,
-          workDir: `${downloaded.jobTmpDir}/degraded-repair`,
-          assertHealthy: () => heartbeat.assertHealthy(),
-        });
-        transcribed.segments = repaired.segments;
-        repairedRegions = repaired.repairedRegions;
-        if (repairedRegions > 0) {
-          console.log(`[worker] chunk ${chunk.chunkIndex}: repaired ${repairedRegions} degraded region(s) (${repaired.placeholderRegions} to manual placeholder)`);
-        }
-      }
-
-      const segments = assignDisplayLabels(transcribed.segments, {
-        knownSpeakers,
-        apiNewLabelToDisplayLabel,
-        expectedSpeakerCount: job.expected_speaker_count,
-        usedDisplayLabels,
+    if (config.transcriptionEngine === "scribe") {
+      const result = await processScribeJob({
+        supabase, config, job, inputPath: downloaded.localPath,
+        workDir: downloaded.jobTmpDir, gainDb, audioDurationSec,
+        assertHealthy: () => heartbeat.assertHealthy(),
+        onReceived: () => {
+          processedAudioSeconds = audioDurationSec;
+          // Failure updates fall back to the claimed job snapshot for non-API errors.
+          // Retain the completed API duration even if a later database save fails.
+          job.processed_audio_seconds = audioDurationSec;
+        },
       });
-      totalSavedSegmentsCount += segments.length;
-      totalSkippedSegmentsCount += transcribed.skippedSegmentsCount;
-
-      if (transcribed.skippedSegmentsCount > 0) {
+      totalSavedSegmentsCount = result.segments.length;
+      totalSkippedSegmentsCount = result.skippedSegmentsCount;
+    } else {
+      const openai = createOpenAIClient(
+        config.openaiApiKey,
+        config.openaiTranscriptionTimeoutSeconds,
+      );
+      const termDictionaryPrompt = await loadTermDictionaryPrompt(supabase, job);
+      if (termDictionaryPrompt) {
         console.warn(
-          `[worker] skipped ${transcribed.skippedSegmentsCount} empty segment(s) for chunk ${chunk.chunkIndex}`,
+          "[worker] term dictionary prompt generated but omitted because prompt is not supported for diarization models",
         );
       }
-
-      if (segments.length === 0) {
-        console.warn(
-          `[worker] chunk ${chunk.chunkIndex} produced 0 usable segment(s) from ${transcribed.sourceSegmentsCount} source segment(s); continuing`,
-        );
-      }
-
-      heartbeat.assertHealthy();
       await assertJobClaimActive(supabase, job);
-      await saveSegments(supabase, job.id, job.user_id, segments);
-      allSegments.push(...segments);
+      const savedSegments = await loadJobSegments(supabase, job.id);
+      const chunkDurationMatches =
+        job.audio_chunk_duration_sec === config.audioChunkSeconds;
+      const shouldRestartFromBeginning =
+        savedSegments.length === 0 || !chunkDurationMatches;
+      let resumeFromChunkIndex = 0;
 
-      if (speakerReferencesEnabled && !chunkUsedFallback && repairedRegions === 0 && knownSpeakers.length < 4) {
-        await addSpeakerReferencesFromChunk({
-          config,
-          chunkPath: chunk.path,
-          chunkStartSec,
-          outDir: `${downloaded.jobTmpDir}/speaker-references`,
-          knownSpeakers,
-          segments,
-          panEnvelope,
-          expectedSpeakerCount: job.expected_speaker_count,
-        });
+      if (shouldRestartFromBeginning) {
+        await clearJobSegments(supabase, job.id);
+        await updateJobProgress(supabase, job, job.progress, 0);
+      } else {
+        resumeFromChunkIndex =
+          Math.max(...savedSegments.map((segment) => segment.chunkIndex)) + 1;
+        console.log(
+          `[worker] resuming job ${job.id} from chunk ${resumeFromChunkIndex} (${new Set(savedSegments.map((segment) => segment.chunkIndex)).size} chunk(s) already saved)`,
+        );
+        await updateJobProgress(
+          supabase,
+          job,
+          calculateProgress(resumeFromChunkIndex, chunks.length),
+          0,
+        );
       }
 
-      const progress = calculateProgress(chunk.chunkIndex + 1, chunks.length);
-      processedAudioSeconds = calculateProcessedAudioSeconds({
-        audioDurationSec,
-        completedChunks: chunk.chunkIndex + 1,
-        chunkSeconds: config.audioChunkSeconds,
-      });
-      await updateJobProgress(
-        supabase,
-        job,
-        progress,
-        totalSkippedSegmentsCount,
-      );
+      const restoredSegments = shouldRestartFromBeginning ? [] : savedSegments;
 
-      console.log(
-        `[worker] saved ${segments.length} segment(s) for chunk ${chunk.chunkIndex}; skipped ${transcribed.skippedSegmentsCount}; progress ${progress}%`,
-      );
-    }
+      totalSavedSegmentsCount = restoredSegments.length;
+      totalSkippedSegmentsCount = 0;
+      const allSegments: NormalizedSegment[] = restoredSegments.map((segment) => ({
+        ...segment,
+      }));
+      const usedDisplayLabels = new Set(restoredSegments.map((segment) => segment.speakerLabel));
+      const knownSpeakers: KnownSpeaker[] = [];
+      const apiNewLabelToDisplayLabel = new Map<string, string>();
+      let speakerReferencesEnabled = config.speakerReferencesEnabled;
 
-    if (totalSavedSegmentsCount === 0) {
-      throw new PermanentJobFailure(
-        `OpenAI transcription produced 0 usable segments across ${chunks.length} chunk(s); skipped ${totalSkippedSegmentsCount} empty segment(s).`,
-        processedAudioSeconds,
-      );
-    }
+      if (!shouldRestartFromBeginning && speakerReferencesEnabled) {
+        const savedSegmentsByChunk = new Map<number, NormalizedSegment[]>();
+        for (const segment of allSegments) {
+          const chunkSegments = savedSegmentsByChunk.get(segment.chunkIndex) ?? [];
+          chunkSegments.push(segment);
+          savedSegmentsByChunk.set(segment.chunkIndex, chunkSegments);
+        }
+        for (const chunk of chunks) {
+          if (chunk.chunkIndex >= resumeFromChunkIndex) {
+            break;
+          }
 
-    if (panEnvelope) {
-      try {
-        const relabeled = relabelSegmentsByPan({
-          segments: allSegments,
-          envelope: panEnvelope,
-          expectedSpeakerCount: job.expected_speaker_count,
-        });
-        console.log(`[worker] ${relabeled.summary}`);
+          await addSpeakerReferencesFromChunk({
+            config,
+            chunkPath: chunk.path,
+            chunkStartSec: chunk.chunkIndex * config.audioChunkSeconds,
+            outDir: `${downloaded.jobTmpDir}/speaker-references`,
+            knownSpeakers,
+            segments: savedSegmentsByChunk.get(chunk.chunkIndex) ?? [],
+            panEnvelope,
+            expectedSpeakerCount: job.expected_speaker_count,
+          });
+        }
+      }
 
-        if (relabeled.applied) {
-          const clusterBySpeakerLabel = new Map(
-            relabeled.labelsByCluster
-              ? [...relabeled.labelsByCluster.entries()].map(([clusterIndex, label]) => [
-                  label,
-                  clusterIndex,
-                ])
-              : [],
+      for (const chunk of chunks) {
+        const chunkStartSec = chunk.chunkIndex * config.audioChunkSeconds;
+
+        if (chunk.chunkIndex < resumeFromChunkIndex) {
+          continue;
+        }
+
+        if (chunk.bytes > 25 * 1024 * 1024) {
+          throw new FinalJobFailure(
+            `Audio chunk ${chunk.chunkIndex} is ${chunk.bytes} bytes, which exceeds OpenAI's 25 MB file limit. AUDIO_CHUNK_SECONDS を下げてください。`,
+            {
+              errorCode: "processing_error",
+              processedAudioSeconds,
+            },
           );
-          const segmentsWithMixSuspects =
-            relabeled.centers && relabeled.labelsByCluster
-              ? relabeled.segments.map((segment) => {
-                  if (segment.needsManualTranscription) {
-                    return {
-                      ...segment,
-                      mixSuspectBoundarySec: null,
-                      mixSuspectSpeakerLabel: null,
-                    };
-                  }
+        }
 
-                  try {
-                    const ownClusterIndex =
-                      clusterBySpeakerLabel.get(segment.speakerLabel) ??
-                      nearestCenterIndex(
-                        computeSegmentPan(
-                          panEnvelope,
-                          segment.startSec,
-                          segment.endSec,
-                        ).pan,
-                        relabeled.centers ?? [],
-                      );
-                    const suspect = detectTailMix({
-                      envelope: panEnvelope,
-                      startSec: segment.startSec,
-                      endSec: segment.endSec,
-                      ownClusterIndex,
-                      centers: relabeled.centers ?? [],
-                    });
+        console.log(
+          `[worker] transcribing chunk ${chunk.chunkIndex} starting at ${chunkStartSec}s`,
+        );
 
-                    if (!suspect) {
+        await touchJobLock(supabase, job);
+
+        let chunkUsedFallback = false;
+        let transcribed: TranscribedChunk;
+        try {
+          transcribed = await transcribeChunkWithOptionalReferences({
+            openai,
+            model: config.openaiTranscriptionModel,
+            chunk,
+            chunkStartSec,
+            promptSuffix: termDictionaryPrompt,
+            knownSpeakers:
+              speakerReferencesEnabled && knownSpeakers.length > 0
+                ? knownSpeakers
+                : undefined,
+            disableReferences() {
+              speakerReferencesEnabled = false;
+            },
+          });
+        } catch (error) {
+          if (!isDiarizeContentFailure(error)) {
+            console.error(
+              `[worker] transcription API failed for job ${job.id} chunk ${chunk.chunkIndex}: ${formatErrorMessage(error)}`,
+            );
+            throw error;
+          }
+
+          console.warn(
+            `[worker] chunk ${chunk.chunkIndex} failed with 5xx; falling back to ${config.diarizeFallbackSubchunkSeconds}s sub-chunks. ${formatErrorMessage(error)}`,
+          );
+          transcribed = await transcribeChunkWithDiarizeFallback({
+            openai,
+            config,
+            job,
+            chunk,
+            chunkStartSec,
+            promptSuffix: termDictionaryPrompt,
+            fallbackDir: `${downloaded.jobTmpDir}/fallback`,
+            assertHealthy: () => heartbeat.assertHealthy(),
+          });
+          chunkUsedFallback = true;
+        }
+
+        let repairedRegions = 0;
+        if (config.degradedRepairEnabled) {
+          const repaired = await repairDegradedRegions({
+            openai, config, chunk, chunkStartSec,
+            segments: transcribed.segments,
+            workDir: `${downloaded.jobTmpDir}/degraded-repair`,
+            assertHealthy: () => heartbeat.assertHealthy(),
+          });
+          transcribed.segments = repaired.segments;
+          repairedRegions = repaired.repairedRegions;
+          if (repairedRegions > 0) {
+            console.log(`[worker] chunk ${chunk.chunkIndex}: repaired ${repairedRegions} degraded region(s) (${repaired.placeholderRegions} to manual placeholder)`);
+          }
+        }
+
+        const segments = assignDisplayLabels(transcribed.segments, {
+          knownSpeakers,
+          apiNewLabelToDisplayLabel,
+          expectedSpeakerCount: job.expected_speaker_count,
+          usedDisplayLabels,
+        });
+        totalSavedSegmentsCount += segments.length;
+        totalSkippedSegmentsCount += transcribed.skippedSegmentsCount;
+
+        if (transcribed.skippedSegmentsCount > 0) {
+          console.warn(
+            `[worker] skipped ${transcribed.skippedSegmentsCount} empty segment(s) for chunk ${chunk.chunkIndex}`,
+          );
+        }
+
+        if (segments.length === 0) {
+          console.warn(
+            `[worker] chunk ${chunk.chunkIndex} produced 0 usable segment(s) from ${transcribed.sourceSegmentsCount} source segment(s); continuing`,
+          );
+        }
+
+        heartbeat.assertHealthy();
+        await assertJobClaimActive(supabase, job);
+        await saveSegments(supabase, job.id, job.user_id, segments);
+        allSegments.push(...segments);
+
+        if (speakerReferencesEnabled && !chunkUsedFallback && repairedRegions === 0 && knownSpeakers.length < 4) {
+          await addSpeakerReferencesFromChunk({
+            config,
+            chunkPath: chunk.path,
+            chunkStartSec,
+            outDir: `${downloaded.jobTmpDir}/speaker-references`,
+            knownSpeakers,
+            segments,
+            panEnvelope,
+            expectedSpeakerCount: job.expected_speaker_count,
+          });
+        }
+
+        const progress = calculateProgress(chunk.chunkIndex + 1, chunks.length);
+        processedAudioSeconds = calculateProcessedAudioSeconds({
+          audioDurationSec,
+          completedChunks: chunk.chunkIndex + 1,
+          chunkSeconds: config.audioChunkSeconds,
+        });
+        await updateJobProgress(
+          supabase,
+          job,
+          progress,
+          totalSkippedSegmentsCount,
+        );
+
+        console.log(
+          `[worker] saved ${segments.length} segment(s) for chunk ${chunk.chunkIndex}; skipped ${transcribed.skippedSegmentsCount}; progress ${progress}%`,
+        );
+      }
+
+      if (totalSavedSegmentsCount === 0) {
+        throw new PermanentJobFailure(
+          `OpenAI transcription produced 0 usable segments across ${chunks.length} chunk(s); skipped ${totalSkippedSegmentsCount} empty segment(s).`,
+          processedAudioSeconds,
+        );
+      }
+
+      if (panEnvelope) {
+        try {
+          const relabeled = relabelSegmentsByPan({
+            segments: allSegments,
+            envelope: panEnvelope,
+            expectedSpeakerCount: job.expected_speaker_count,
+          });
+          console.log(`[worker] ${relabeled.summary}`);
+
+          if (relabeled.applied) {
+            const clusterBySpeakerLabel = new Map(
+              relabeled.labelsByCluster
+                ? [...relabeled.labelsByCluster.entries()].map(([clusterIndex, label]) => [
+                    label,
+                    clusterIndex,
+                  ])
+                : [],
+            );
+            const segmentsWithMixSuspects =
+              relabeled.centers && relabeled.labelsByCluster
+                ? relabeled.segments.map((segment) => {
+                    if (segment.needsManualTranscription) {
                       return {
                         ...segment,
                         mixSuspectBoundarySec: null,
@@ -485,69 +431,97 @@ export async function processJob(
                       };
                     }
 
-                    return {
-                      ...segment,
-                      mixSuspectBoundarySec: suspect.boundarySec,
-                      mixSuspectSpeakerLabel:
-                        relabeled.labelsByCluster?.get(suspect.intruderClusterIndex) ??
-                        null,
-                    };
-                  } catch (error) {
-                    console.warn(
-                      `[worker] tail mix detection skipped for job ${job.id} chunk ${segment.chunkIndex} segment ${segment.segmentIndex}: ${formatErrorMessage(error)}`,
-                    );
-                    return segment;
-                  }
-                })
-              : relabeled.segments;
-          const changedSegments = segmentsWithMixSuspects.filter((segment, index) => {
-            const original = allSegments[index];
+                    try {
+                      const ownClusterIndex =
+                        clusterBySpeakerLabel.get(segment.speakerLabel) ??
+                        nearestCenterIndex(
+                          computeSegmentPan(
+                            panEnvelope,
+                            segment.startSec,
+                            segment.endSec,
+                          ).pan,
+                          relabeled.centers ?? [],
+                        );
+                      const suspect = detectTailMix({
+                        envelope: panEnvelope,
+                        startSec: segment.startSec,
+                        endSec: segment.endSec,
+                        ownClusterIndex,
+                        centers: relabeled.centers ?? [],
+                      });
 
-            return (
-              segment.speakerLabel !== original?.speakerLabel ||
-              segment.mixSuspectBoundarySec !== (original?.mixSuspectBoundarySec ?? null) ||
-              segment.mixSuspectSpeakerLabel !== (original?.mixSuspectSpeakerLabel ?? null)
-            );
-          });
-          const mixSuspectCount = segmentsWithMixSuspects.filter(
-            (segment) => segment.mixSuspectBoundarySec !== null && segment.mixSuspectBoundarySec !== undefined,
-          ).length;
+                      if (!suspect) {
+                        return {
+                          ...segment,
+                          mixSuspectBoundarySec: null,
+                          mixSuspectSpeakerLabel: null,
+                        };
+                      }
 
-          for (const chunkSegments of groupSegmentsByChunk(changedSegments)) {
-            await saveSegments(supabase, job.id, job.user_id, chunkSegments);
-          }
+                      return {
+                        ...segment,
+                        mixSuspectBoundarySec: suspect.boundarySec,
+                        mixSuspectSpeakerLabel:
+                          relabeled.labelsByCluster?.get(suspect.intruderClusterIndex) ??
+                          null,
+                      };
+                    } catch (error) {
+                      console.warn(
+                        `[worker] tail mix detection skipped for job ${job.id} chunk ${segment.chunkIndex} segment ${segment.segmentIndex}: ${formatErrorMessage(error)}`,
+                      );
+                      return segment;
+                    }
+                  })
+                : relabeled.segments;
+            const changedSegments = segmentsWithMixSuspects.filter((segment, index) => {
+              const original = allSegments[index];
 
-          console.log(
-            `[worker] pan relabel resaved ${changedSegments.length} changed segment(s) for job ${job.id}; mix suspects=${mixSuspectCount}`,
-          );
-
-          if (
-            config.mixResplitEnabled &&
-            mixSuspectCount > 0 &&
-            relabeled.centers &&
-            relabeled.labelsByCluster
-          ) {
-            const result = await resplitMixSuspects({
-              supabase,
-              openai,
-              ffmpegPath: config.ffmpegPath,
-              inputPath: downloaded.localPath,
-              timeoutMs: config.ffmpegTimeoutSeconds * 1000,
-              outDir: `${downloaded.jobTmpDir}/mix-resplit`,
-              jobId: job.id,
-              centers: relabeled.centers,
-              labelsByCluster: relabeled.labelsByCluster,
-              segments: segmentsWithMixSuspects,
+              return (
+                segment.speakerLabel !== original?.speakerLabel ||
+                segment.mixSuspectBoundarySec !== (original?.mixSuspectBoundarySec ?? null) ||
+                segment.mixSuspectSpeakerLabel !== (original?.mixSuspectSpeakerLabel ?? null)
+              );
             });
+            const mixSuspectCount = segmentsWithMixSuspects.filter(
+              (segment) => segment.mixSuspectBoundarySec !== null && segment.mixSuspectBoundarySec !== undefined,
+            ).length;
+
+            for (const chunkSegments of groupSegmentsByChunk(changedSegments)) {
+              await saveSegments(supabase, job.id, job.user_id, chunkSegments);
+            }
+
             console.log(
-              `[worker] mix resplit processed ${result.processedCount} segment(s), inserted ${result.insertedCount} segment(s) for job ${job.id}`,
+              `[worker] pan relabel resaved ${changedSegments.length} changed segment(s) for job ${job.id}; mix suspects=${mixSuspectCount}`,
             );
+
+            if (
+              config.mixResplitEnabled &&
+              mixSuspectCount > 0 &&
+              relabeled.centers &&
+              relabeled.labelsByCluster
+            ) {
+              const result = await resplitMixSuspects({
+                supabase,
+                openai,
+                ffmpegPath: config.ffmpegPath,
+                inputPath: downloaded.localPath,
+                timeoutMs: config.ffmpegTimeoutSeconds * 1000,
+                outDir: `${downloaded.jobTmpDir}/mix-resplit`,
+                jobId: job.id,
+                centers: relabeled.centers,
+                labelsByCluster: relabeled.labelsByCluster,
+                segments: segmentsWithMixSuspects,
+              });
+              console.log(
+                `[worker] mix resplit processed ${result.processedCount} segment(s), inserted ${result.insertedCount} segment(s) for job ${job.id}`,
+              );
+            }
           }
+        } catch (error) {
+          console.warn(
+            `[worker] pan relabel failed for job ${job.id}; keeping API speaker labels. ${formatErrorMessage(error)}`,
+          );
         }
-      } catch (error) {
-        console.warn(
-          `[worker] pan relabel failed for job ${job.id}; keeping API speaker labels. ${formatErrorMessage(error)}`,
-        );
       }
     }
 
@@ -561,6 +535,10 @@ export async function processJob(
       await updateProjectProgress(supabase, job.project_id);
     }
   } catch (error) {
+    if (error instanceof ScribeTranscriptionError) {
+      const FailureClass = error.retryable ? RetryableJobFailure : FinalJobFailure;
+      throw new FailureClass(error.message, { cause: error, errorCode: error.errorCode, processedAudioSeconds });
+    }
     if (error instanceof OpenAITranscriptionError) {
       const FailureClass =
         error.errorCode === "quota_exceeded" ||

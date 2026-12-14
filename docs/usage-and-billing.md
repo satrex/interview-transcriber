@@ -1,9 +1,9 @@
 # Usage and Billing Operations
 
-OpenAI transcription cost should be tracked by audio minutes. The current schema records:
+ElevenLabs Scribe transcription cost (or OpenAI during rollback) should be tracked by audio minutes. The current schema records:
 
 - `audio_duration_sec`: source audio duration from upload or ffprobe.
-- `processed_audio_seconds`: audio seconds actually completed by the worker.
+- `processed_audio_seconds`: for Scribe, the full audio duration after a successful API response; for OpenAI, completed chunk duration. This is not an invoice total: retries, including timeouts, can be charged more than once.
 - `cost_estimate_usd`: reserved for a future pricing configuration.
 - `error_code`: machine-readable failure reason for operations.
 
@@ -54,12 +54,9 @@ order by failed_at desc;
 
 ## Re-run a Failed Job
 
-Use this only after confirming the source audio still exists in Supabase Storage. If partial `transcription_segments` exist for the job, delete them before re-running or confirm the worker will clear and replace them at the start of transcription. Segment rows are source transcript records for the job; do not edit them manually as a correction workflow.
+Use this only after confirming the source audio still exists in Supabase Storage. Keep existing `transcription_segments`: Scribe clears and replaces them only after a successful whole-part response. OpenAI rollback resumes saved chunks when the chunk duration matches. Segment rows are source transcript records for the job; do not edit them manually as a correction workflow.
 
 ```sql
-delete from transcription_segments
-where job_id = '<job_id>';
-
 update transcription_jobs
 set
   status = 'queued',
@@ -76,3 +73,5 @@ set
   updated_at = now()
 where id = '<job_id>';
 ```
+
+Scribe quota errors (HTTP 402 or `insufficient_credits` / `quota_exceeded` code/status, even on HTTP 401) are final. Authentication errors and other 4xx are also final. Timeouts allow 2 API attempts, rate limits 3, and 5xx/network failures 4; transient exhaustion follows the existing job retry policy.

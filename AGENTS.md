@@ -18,7 +18,7 @@ The app accepts long audio recordings, typically around 2 hours, and turns them 
 - Background worker: Sakura VPS
 - Worker runtime: Node.js or Python, selected for simplicity
 - Audio processing: ffmpeg
-- Transcription engine: OpenAI high-accuracy transcription with diarization
+- Transcription engine: ElevenLabs Scribe v3 with diarization (OpenAI emergency rollback)
 - The Vercel app must not perform long-running audio processing directly.
 
 ## Core constraints
@@ -39,7 +39,7 @@ The app accepts long audio recordings, typically around 2 hours, and turns them 
 4. Worker picks queued job.
 5. Worker downloads audio.
 6. Worker splits audio with ffmpeg.
-7. Worker sends chunks to OpenAI transcription API with diarization.
+7. Worker sends the whole job as FLAC to ElevenLabs Scribe v3 with diarization; chunks remain for browser playback.
 8. Worker saves segments to Supabase.
 9. Web app displays transcript grouped by speaker.
 10. Export Markdown.

@@ -42,7 +42,7 @@ Sakura VPS Worker
   -> Poll queued jobs from Supabase
   -> Download audio from Supabase Storage
   -> Split audio with ffmpeg
-  -> Send chunks to OpenAI transcription API
+  -> Send whole job FLAC to ElevenLabs Scribe v3 (retain chunks for playback)
   -> Normalize diarization output
   -> Save segments and Markdown to Supabase
 ```
@@ -71,7 +71,7 @@ The app should not:
 - Claim one job at a time
 - Download source audio to a temporary directory
 - Split long audio into chunks
-- Call OpenAI transcription with diarization support
+- Call ElevenLabs Scribe v3 once per job with diarization (OpenAI chunk rollback is optional)
 - Normalize transcription output into a stable segment format
 - Save segments and generated Markdown
 - Update job status and progress
@@ -238,6 +238,11 @@ OPENAI_PUNCTUATION_MODEL=
 SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=
 
+TRANSCRIPTION_ENGINE=scribe
+ELEVENLABS_API_KEY=
+ELEVENLABS_MODEL=scribe_v3
+ELEVENLABS_TIMEOUT_SECONDS=300
+# Required only for TRANSCRIPTION_ENGINE=openai
 OPENAI_API_KEY=
 OPENAI_TRANSCRIPTION_MODEL=
 
@@ -271,9 +276,9 @@ This keeps the web request short and durable.
 3. The worker downloads the source audio from Supabase Storage.
 4. The worker writes the file into a temporary working directory.
 5. The worker splits audio into chunks using `ffmpeg`.
-6. The worker sends each chunk to the OpenAI transcription API.
+6. The worker sends a whole-job mono 16 kHz FLAC to Scribe v3; playback WAV chunks share its gain and limiter.
 7. The worker normalizes diarization output into a common segment schema.
-8. The worker inserts rows into `transcription_segments`.
+8. After successful transcription, the worker checks the active claim, clears old segments, and saves new segments by chunk. API failure preserves existing results.
 9. The worker generates magazine-friendly Markdown.
 10. The worker updates the job row to `completed`.
 11. The worker deletes all temporary files.
@@ -304,7 +309,7 @@ Target behavior:
 
 ## Transcript Normalization
 
-OpenAI transcription output may evolve. The worker should normalize model output into the app's internal segment format before saving.
+Transcription API output may evolve. The worker should normalize model output into the app's internal segment format before saving.
 
 Normalized segment shape:
 
@@ -429,7 +434,7 @@ To make this migration easier:
 5. Implement jobs list and job detail pages
 6. Add worker skeleton with polling and claim logic
 7. Add audio download and `ffmpeg` chunking
-8. Add OpenAI transcription integration and normalization
+8. Add Scribe transcription integration and normalization (OpenAI emergency rollback)
 9. Add Markdown generation and export
 10. Tighten failure handling and cleanup
 
@@ -437,7 +442,7 @@ To make this migration easier:
 
 These are intentionally deferred until implementation:
 
-- Exact OpenAI transcription model name
+- Engine/model selection: Scribe v3 by default, configurable OpenAI rollback
 - Exact diarization response mapping
-- Whether job progress is chunk-based or stage-based
+- Progress: Scribe send/receive/save stages (15/90–99); OpenAI per chunk
 - Whether Markdown should also be exportable as a file download in Phase 1

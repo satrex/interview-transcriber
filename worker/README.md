@@ -11,13 +11,20 @@ The worker:
 - Downloads the source audio from Supabase Storage
 - Runs `ffprobe` to read audio metadata
 - Splits audio into 5-minute chunks with `ffmpeg`
-- Sends each chunk to the OpenAI Transcription API
+- Sends the whole job (30-minute project part) as mono 16 kHz FLAC to ElevenLabs Scribe v3; keeps WAV chunks for playback
 - Saves diarized segments into `transcription_segments`
-- Updates job progress after each chunk
-- Marks the job as `completed` after all chunks succeed
+- Updates progress before sending (15), after receiving (90), and while saving chunks (up to 99)
+- Marks the job as `completed` after all segments are saved
 - Deletes temporary files
 
-The transcription model is configured through `OPENAI_TRANSCRIPTION_MODEL` so it can be changed if model names, pricing, or availability change.
+`TRANSCRIPTION_ENGINE=scribe` is the default. It requires `ELEVENLABS_API_KEY`,
+uses `ELEVENLABS_MODEL=scribe_v3`, and times out after
+`ELEVENLABS_TIMEOUT_SECONDS=300`. `OPENAI_API_KEY` is not required for Scribe.
+`TRANSCRIPTION_ENGINE=openai` requires `OPENAI_API_KEY` instead and preserves the
+existing chunk pipeline. It is an emergency rollback until the old models stop
+on 2027-02-26 (see the implementation brief). Unknown engine values and missing
+selected-engine keys fail at startup; there is no automatic engine fallback.
+Startup logs identify the engine and model, never the key.
 
 ## Requirements
 
@@ -47,6 +54,12 @@ AUDIO_CHUNK_SECONDS=300
 DIARIZE_FALLBACK_SUBCHUNK_SECONDS=75
 WORKER_DOWNLOAD_TIMEOUT_SECONDS=900
 
+TRANSCRIPTION_ENGINE=scribe
+ELEVENLABS_API_KEY=
+ELEVENLABS_MODEL=scribe_v3
+ELEVENLABS_TIMEOUT_SECONDS=300
+
+# Emergency rollback only
 OPENAI_API_KEY=
 OPENAI_TRANSCRIPTION_MODEL=gpt-4o-transcribe-diarize
 OPENAI_TRANSCRIPTION_TIMEOUT_SECONDS=1800
@@ -70,6 +83,32 @@ The worker stays running and polls for claimable jobs every `WORKER_POLL_INTERVA
 
 Job claiming is handled by the Supabase RPC function `claim_next_transcription_job`. It uses row locking so multiple workers do not claim the same job at the same time. Keep `MAX_CONCURRENT_JOBS=1`; parallel job and parallel chunk processing are intentionally not enabled yet. A `processing` job whose `locked_at` is older than `WORKER_LOCK_TIMEOUT_MINUTES` can be claimed again until `WORKER_MAX_ATTEMPTS` is reached. While a worker is active, it refreshes `locked_at` periodically so a long-running job is not treated as stale. Transient Supabase communication failures are retried with exponential backoff; heartbeat refresh failures only stop the job after `WORKER_MAX_LOCK_REFRESH_FAILURES` consecutive failed refresh operations.
 
+Scribe sends Japanese (`jpn`), word timestamps, diarization and enabled dictionary
+terms as repeated `keyterms` fields. It deliberately omits `num_speakers`: forcing
+the expected count collapsed some recordings to one speaker. It never runs pan
+analysis/relabel, speaker references, 5xx fallback, degraded repair or mix-resplit.
+
+Scribe failures: quota (402 or quota code/status, even with 401), auth (401/403),
+and other 4xx are final. Rate limits use at most 3 attempts with 30/60 second waits;
+timeouts use at most 2 attempts with a 15 second wait; 5xx/network failures use at
+most 4 attempts with 15/30/45 second waits. Exhausted transient failures follow the
+existing job retry policy. Retries can charge again, especially after a timeout.
+`ELEVENLABS_TIMEOUT_SECONDS` defaults to 300 seconds. Node's built-in fetch
+(undici) also limits the wait for response headers to 300 seconds, even when this
+setting is higher. Header/body timeouts (`UND_ERR_HEADERS_TIMEOUT` /
+`UND_ERR_BODY_TIMEOUT`) are classified as `transcription_timeout`, with at most
+2 attempts. Measured 30-minute recordings took 32–40 seconds to transcribe.
+A keyterms-specific 400/422 retries once without terms. Heartbeats continue while
+waiting and are checked before each request.
+
+Scribe never resumes partway: existing segments are replaced only after a successful
+API response with usable segments. Claim and heartbeat checks precede deletion and
+each chunk save. A failed API call preserves old results. An empty result fails.
+The delete and saves are separate operations; a database failure during saving can
+leave partial results, which the next successful whole-part request replaces.
+
+### OpenAI rollback behavior
+
 OpenAI transcription API failures are classified separately from job attempts. The OpenAI SDK's internal retries are disabled so the worker controls retry timing:
 
 - `quota_exceeded`: billing/quota 429, including `insufficient_quota`, is not retried. The job is marked `failed`.
@@ -87,7 +126,7 @@ The recommended defaults are `AUDIO_CHUNK_SECONDS=300` and `OPENAI_TRANSCRIPTION
 
 Some audio content deterministically makes the diarization model fail with an HTTP 5xx (or hang into a timeout) no matter how many times it is retried — typically overlap-heavy stretches with many back-channel responses. When a chunk exhausts its 5xx/timeout retries, the worker does not fail the job immediately. Instead it re-splits that chunk into `DIARIZE_FALLBACK_SUBCHUNK_SECONDS` (default 75) sub-chunks and transcribes each one with the same diarization model. Any sub-chunk that still fails the same way falls back to `whisper-1` (no diarization), producing text-only segments whose speaker labels need manual review. Only if `whisper-1` also fails is the chunk error propagated to requeue the job. Known speaker references are not sent on the fallback path, and a chunk recovered via fallback is not used as a source of new speaker references. The fallback is always on; it does nothing unless a 5xx/timeout actually occurs.
 
-## Speaker Identity
+## Speaker Identity (OpenAI rollback only)
 
 The worker keeps sending mono 16 kHz WAV chunks to the diarization model, then improves speaker identity across chunks as a best-effort post-processing step.
 
@@ -186,7 +225,7 @@ The Docker image installs `ffmpeg` and runs the same long-lived polling worker.
 
 ## Resetting a Job
 
-Normally use the retry button in the UI. It resets a failed job to `queued` while preserving saved transcription segments so the worker can resume after the last saved chunk. The project-part retry endpoint follows the same behavior.
+Normally use the retry button in the UI. It resets a failed job to `queued` while preserving saved transcription segments so OpenAI can resume after the last saved chunk; Scribe replaces them after its next successful whole-part response. The project-part retry endpoint follows the same behavior.
 
 Manual SQL is intended for development/debugging only:
 
@@ -209,14 +248,14 @@ where id = '<job-id>';
 
 ```
 
-Do not delete `transcription_segments` for a normal retry. If saved segments exist and `audio_chunk_duration_sec` still matches `AUDIO_CHUNK_SECONDS`, the worker logs `resuming job ... from chunk N` and skips completed chunks. If the chunk duration changed, or no segments exist, it clears the job's segments and starts from chunk 0. To intentionally restart completely from the beginning, also run:
+Do not delete `transcription_segments` for a normal retry. For OpenAI only, if saved segments exist and `audio_chunk_duration_sec` still matches `AUDIO_CHUNK_SECONDS`, the worker logs `resuming job ... from chunk N` and skips completed chunks. If the chunk duration changed, or no segments exist, it clears the job's segments and starts from chunk 0. To intentionally restart completely from the beginning, also run:
 
 ```sql
 delete from transcription_segments
 where job_id = '<job-id>';
 ```
 
-### Degraded repetition repair
+### Degraded repetition repair (OpenAI rollback only)
 
 `DEGRADED_REPAIR_ENABLED` defaults to `true`. Set it to `false` to skip detection
 and repair entirely. After either normal diarization or the existing 5xx fallback,
@@ -271,9 +310,9 @@ All chunks share the same gain. Silence at or below -70 LUFS, invalid measuremen
 ffmpeg errors and timeouts log a warning and continue without adjustment.
 Measurement uses the existing `FFMPEG_TIMEOUT_SECONDS` timeout.
 
-Transcription and browser playback use the same adjusted chunks. Existing jobs'
-playback volume does not change until reprocessing. Resume recreates chunks using
-the same deterministic measurement; saved transcript segments are still skipped.
+Scribe FLAC and browser playback chunks use the same gain, limiter, mono downmix and 16 kHz sample rate. OpenAI transcribes the adjusted WAV chunks. Existing jobs'
+playback volume does not change until reprocessing. OpenAI resume recreates chunks using
+the same deterministic measurement and skips saved transcript segments. Scribe always transcribes the whole part.
 Fallback re-splitting and degraded repair inherit adjusted chunk audio without
 applying gain again. Stereo pan analysis and optional L/R mix re-splitting use the
 original source and are unaffected (`SPEAKER_MIX_RESPLIT_ENABLED=false` by default).
@@ -291,3 +330,20 @@ Implementation/test choices: mono downmix is explicit in the adjustment filter
 because output `-ac 1` runs after filtering. The integration test uses a sine
 attenuated by 12 dB; attenuation by 30 dB would require more than the allowed
 18 dB gain to reach -20 LUFS. Gain-cap behavior is tested separately.
+
+## Local Scribe verification (no Supabase)
+
+Provide `ELEVENLABS_API_KEY` in the process environment, then run:
+
+```bash
+cd worker
+npm run transcribe-local -- /path/to/audio.wav --out /tmp/scribe-output --keyterms 架空語,Example
+```
+
+This script does not load `.env` files or use Supabase. It uses the production
+FLAC/API/segment pipeline and writes `segments.json` and `transcript.md`
+(`[hh:mm:ss] A: text`). It prints segment counts by speaker and elapsed seconds.
+It honors `ELEVENLABS_MODEL`, `ELEVENLABS_TIMEOUT_SECONDS`, `FFMPEG_PATH`,
+`FFMPEG_TIMEOUT_SECONDS`, `AUTO_LEVEL_ENABLED`, and `AUDIO_CHUNK_SECONDS`.
+Temporary FLAC is removed even on failure. The existing code default for
+`AUDIO_CHUNK_SECONDS` remains 600; deployments/examples recommend 300 for playback.

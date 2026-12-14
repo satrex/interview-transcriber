@@ -7,35 +7,27 @@ misrecognized.
 
 ## Purpose
 
-The dictionary is used before transcription as prompt context. It is not a
-post-processing replacement system.
+The dictionary is used before transcription as listening hints, never as a
+post-processing replacement system. Scribe receives enabled entries' `term`
+values as repeated `keyterms` fields. `aliases`, readings and descriptions are
+not sent: aliases are spellings to avoid and could encourage errors.
 
-When a job is created, the user can select one dictionary. The worker loads that
-dictionary and appends enabled entries to the OpenAI transcription prompt. The
-model receives the terms as listening hints, while the original
-`transcription_segments` rows remain source transcript records.
+The OpenAI rollback path retains its old prompt builder but omits dictionary
+prompts from diarization requests, which do not support them. Corrections stay
+in the human editing layer.
 
-Current limitation: diarization transcription models do not support the
-`prompt` parameter. In the current speaker-diarized worker path, dictionary
-prompts are generated for future compatibility but omitted from the OpenAI
-request. They are only effective for a future non-diarized transcription path or
-another model-supported glossary mechanism.
+## Keyterm limits
 
-Do not use term dictionaries to automatically rewrite transcript text after the
-fact. Corrections should stay in the human editing layer.
-
-## Prompt limits
-
-The worker includes only enabled entries and caps the prompt hint list at about
-50 terms. This keeps the transcription request focused and avoids overly long
-prompts that can dilute the strongest hints. Entries are ordered by:
+The worker removes `< > { } [ ] \`, collapses whitespace, deduplicates, and keeps
+at most 100 nonempty terms of at most 50 characters and 5 whitespace-separated
+words. Dropped entries are counted in a warning. Entries are ordered by:
 
 - `sort_order asc`
 - `priority asc`
 - `term asc`
 
-Use lower `priority` values for important terms. Keep descriptions short; long
-descriptions may be truncated or omitted in prompt construction.
+Lower `priority` values favor important terms. A keyterms-specific 400/422 causes
+one retry without terms, so a malformed dictionary does not fail the job.
 
 ## YAML format
 
@@ -76,7 +68,7 @@ future re-import.
   and music or equipment terms.
 - Add common spelling variants and romanized forms as aliases.
 - Keep each dictionary focused on the interview or subject area.
-- Avoid very long dictionaries. If everything is important, the prompt becomes
+- Avoid very long dictionaries. If everything is important, the hint list becomes
   less useful.
 - Disable stale terms instead of deleting them when they may be useful later.
 

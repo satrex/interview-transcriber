@@ -1,3 +1,4 @@
+import "dotenv/config";
 import { loadConfig } from "./config.js";
 import { claimQueuedJob, markJobAttemptFailed } from "./jobs.js";
 import { processProject, claimQueuedProject, updateProjectProgress } from "./projects.js";
@@ -31,6 +32,7 @@ async function main() {
   let lastNoJobLogAt = 0;
 
   console.log(`[worker] starting ${config.workerId}`);
+  console.log(`[worker] transcription engine: ${config.transcriptionEngine}; model: ${config.transcriptionEngine === "scribe" ? config.elevenlabsModel : config.openaiTranscriptionModel}`);
   console.log("[worker] node version:", process.version);
   console.log(`[worker] max concurrent jobs: ${config.maxConcurrentJobs}`);
   console.log(`[worker] poll interval: ${config.pollIntervalMs}ms`);

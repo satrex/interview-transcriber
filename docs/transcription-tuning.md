@@ -7,80 +7,42 @@ the source transcript after the fact.
 
 ## Current API tuning
 
-The worker sets the OpenAI transcription request language explicitly:
+The default engine is ElevenLabs Scribe v3. The worker sends `language_code=jpn`,
+`diarize=true`, `timestamps_granularity=word`, `tag_audio_events=false`, and
+`temperature=0`. It sends a whole job (30-minute project part) in one request so
+speaker identities do not reset at playback chunk boundaries. `num_speakers` is
+omitted because forcing the expected count collapsed speakers on real recordings.
+Enabled dictionary terms are sent as repeated `keyterms` fields; aliases are
+excluded because they would encourage unwanted spellings. A keyterms-specific
+400/422 retries once without terms.
 
-```ts
-language: "ja"
-```
+Word output is split on speaker changes, silence, sentence/length thresholds and
+playback chunk boundaries. Closing brackets and punctuation attach to the previous
+segment. Standalone opening brackets follow the next word's speaker and timing,
+and are discarded if no word follows. Open brackets suppress linguistic splits
+but not speaker or chunk changes. Words starting with `ー`, small kana
+(`ぁぃぅぇぉっゃゅょゎ` and their katakana equivalents), or `ん`/`ン` also suppress
+silence and sentence/length splits, while speaker and chunk changes still win. Speaker
+labels are assigned in first-appearance order A–Z, then unknown, without clamping
+to the expected count. Only whitespace, ellipses and trailing false starts are
+formatted. No words are replaced or rewritten.
 
-Japanese is the primary expected language for this app. Fixing the language
-prevents chunk-level automatic language detection from drifting toward English,
-which can otherwise happen when a chunk begins with silence, music, a short
-utterance, or an ambiguous phrase.
-
-When the selected transcription model supports prompts, the worker can use this
-transcription prompt:
-
-```txt
-これは日本語のインタビュー音声です。
-翻訳せず、日本語のまま文字起こししてください。
-口語、相槌、固有名詞、音楽用語を含みます。
-```
-
-The important instruction is that the model should not translate and should keep
-the output in Japanese. The extra context reflects the expected source material:
-spoken interviews with backchannels, proper nouns, and music-related terms.
-
-Important limitation: diarization transcription models do not support the
-`prompt` parameter. For diarized jobs, the worker does not send `prompt` at all,
-including term dictionary hints. It keeps supported request parameters such as
-`language: "ja"` and `temperature: 0`.
-
-Term dictionary prompt injection is therefore only effective for a future
-non-diarized transcription path. For diarized transcription, dictionary support
-needs a different design, such as a model-supported glossary mechanism if one
-becomes available, or a human editing workflow after the source transcript is
-created.
-
-The worker sets:
-
-```ts
-temperature: 0
-```
-
-This keeps decoding as stable as the API allows and reduces unnecessary
-interpretation. It does not guarantee perfect output, but it is a safer default
-for editorial source transcripts.
+`TRANSCRIPTION_ENGINE=openai` preserves the old chunk pipeline for emergency
+rollback. Its language is `ja`, temperature is 0, and diarization requests omit
+prompts (including dictionary prompts). Pan relabel, references, fallback,
+degraded repair and mix-resplit belong only to that rollback path.
 
 ## Chunk boundary risk
 
-The worker currently splits long audio into independent 600 second chunks. This
-is durable and simple, but chunk starts are more likely to lack context. A chunk
-that starts mid-sentence, after silence, or during music can be more vulnerable
-to language or content drift than the middle of a chunk.
-
-A possible future improvement is a small overlap between chunks, such as adding
-the previous 2 to 3 seconds of audio to the beginning of the next chunk. That
-would give the transcription model a little more context at boundaries.
-
-Do not add overlap without also designing duplicate handling. Overlap can create
-duplicate segments near boundaries, and this project treats
-`transcription_segments` as source transcript records. Any overlap design should:
-
-- Keep canonical segment timestamps based on the original audio.
-- Avoid inserting duplicated boundary segments.
-- Preserve diarization labels returned for each accepted segment.
-- Keep chunk progress and retry behavior simple.
-- Avoid mutating existing `transcription_segments` as an automatic correction
-  workflow.
-
-For now, overlap is a design note only. The current implementation keeps the
-existing chunk and segment structure unchanged.
+Scribe receives the whole job, not independent playback chunks. Browser playback
+still uses WAV chunks and stops at each chunk end, so segments split when a word
+starts in a different playback chunk. A single word that crosses the boundary is
+not split internally. There is no overlap or duplicate-word reconstruction.
 
 ## Recommended audio format
 
-The worker normalizes chunks for transcription as mono 16 kHz PCM WAV before
-sending them to OpenAI. For source uploads or browser-side compression, prefer:
+The worker prepares mono 16 kHz FLAC for Scribe and PCM WAV playback chunks with
+the same fixed gain and limiter. OpenAI rollback transcribes the WAV chunks. For source uploads or browser-side compression, prefer:
 
 - Mono audio.
 - 16 kHz sample rate or higher.
