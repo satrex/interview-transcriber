@@ -64,6 +64,11 @@ const MEDIA_ERROR_CODE = {
   MEDIA_ERR_SRC_NOT_SUPPORTED: 4,
 } as const;
 
+// セグメントの開始時刻は発話の立ち上がりより少し遅れがちで、そのまま再生すると
+// 語頭が切れる。少し手前から再生して聞き取れるようにする。
+// チャンク再生ではチャンク先頭(0秒)より前には遡れない。
+const SEGMENT_PREROLL_SEC = 0.5;
+
 const AUDIO_ERROR_MESSAGE =
   "音声を再生できませんでした。詳細はコンソールを確認してください。";
 
@@ -155,7 +160,10 @@ export function useSegmentAudioPlayback(
         return;
       }
 
-      const targetSeekTime = getPlayableStartSec(source.startSec, audio);
+      const targetSeekTime = getPlayableStartSec(
+        source.startSec - SEGMENT_PREROLL_SEC,
+        audio,
+      );
       targetSeekTimeRef.current = targetSeekTime;
       audio.currentTime = targetSeekTime;
       await waitForAudioReadyAfterSeek(audio);
